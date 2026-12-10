@@ -163,9 +163,9 @@ bus.Subscribe(ctx, events.Subscription{
 ```
 
 The ID is **claimed before the handler runs**, so two workers handed the same
-event concurrently do not both process it. If the handler then returns an error,
-the claim is released, so the retry is not mistaken for a duplicate — a
-transient failure retries normally and only a genuine redelivery is dropped.
+event concurrently do not both process it. If the handler then returns an error
+or panics, the claim is released, so the retry is not mistaken for a duplicate —
+a transient failure retries normally and only a genuine redelivery is dropped.
 
 Releasing is an optional capability: a custom `DedupeStore` may also implement
 `events.DedupeReleaser`. Both bundled stores do. A store that does not cannot
@@ -208,6 +208,23 @@ events.Subscription{
 It fires once per panicking attempt — three times for a handler that panics
 through `MaxRetry: 2` — and runs on the delivery goroutine, so it must not
 block. A panic inside the hook is not recovered again.
+
+### Permanent failures
+
+A handler that knows a retry cannot help — a payload it rejects, a receiver that
+answered `404` — wraps `events.ErrPermanent` into its error. The remaining
+attempts are skipped and the event goes straight to the DLQ, or is dropped with
+an ERROR when there is none, exactly as on exhaustion:
+
+```go
+func handleInvoice(ctx context.Context, e events.Event) error {
+    var inv Invoice
+    if err := json.Unmarshal(e.Data, &inv); err != nil {
+        return fmt.Errorf("%w: %w", events.ErrPermanent, err)
+    }
+    return process(ctx, inv)
+}
+```
 
 ### Dead-lettering
 

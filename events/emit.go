@@ -116,7 +116,19 @@ func Emit(pub Publisher, cfgs ...EmitConfig) maniflex.MiddlewareFunc {
 		// carries hidden and write-only columns the response serializer strips
 		// (audit EV-1). The payload reaches every subscriber, the persisted
 		// outbox row, and the realtime hub (RT-6), none of which redact again.
-		data, _ := json.Marshal(maniflex.RedactRecord(ctx.Model, ctx.DBResult))
+		//
+		// A marshal failure — a NaN in a computed float, a type with no JSON
+		// form — skips the event. It used to be discarded, publishing the event
+		// with "data":null to every subscriber and the outbox (audit EVT-14).
+		data, err := json.Marshal(maniflex.RedactRecord(ctx.Model, ctx.DBResult))
+		if err != nil {
+			ctx.Logger().Error("events: record could not be encoded, event not emitted",
+				slog.String("type", cfg.Type(ctx)),
+				slog.String("model", ctx.Model.Name),
+				slog.String("record_id", ctx.ResourceID),
+				slog.String("error", err.Error()))
+			return nil
+		}
 
 		e := Event{
 			ID:        newID(),
@@ -167,7 +179,9 @@ func Emit(pub Publisher, cfgs ...EmitConfig) maniflex.MiddlewareFunc {
 					// swallowed error is an event that vanished without trace.
 					// A saturated in-process bus reports inproc.ErrQueueFull
 					// this way, which is the only signal that it is shedding.
-					ctx.Logger().Error("events: publish failed, event dropped",
+					// Worded for that case too: inproc still enqueues to every
+					// subscriber with room, so "dropped" overstated it (EVT-14).
+					ctx.Logger().Error("events: publish failed; the event did not reach at least one subscriber",
 						slog.String("type", e.Type),
 						slog.String("id", e.ID),
 						slog.String("error", err.Error()))

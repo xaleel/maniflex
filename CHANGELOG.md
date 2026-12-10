@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Bugfix:** fixed `events.Dedupe` keeping its claim when the handler panics: the retry was dropped as a duplicate and the event acknowledged, never processed or dead-lettered.
+- **Bugfix (behaviour change):** `events.Webhook` no longer acks a 4xx as delivered. `408`/`429` are retried, honouring `Retry-After`; other non-2xx answers return an error wrapping the new `events.ErrPermanent`, which makes `DeliverWithRetry` skip the remaining retries and dead-letter at once. **Migrate:** set `Subscription.DLQ` to keep failed deliveries.
+- **Security (behaviour change):** `events.Webhook` refuses cross-origin redirects, which re-sent the signed body and `Headers` (API keys) to the target, and spaces its retries. Adds `WebhookConfig.HTTPClient` and an opt-in `TimestampHeader` that signs `"<ts>.<body>"` as `integration.WebhookReceiver` verifies. **Migrate:** point `URL` at the final endpoint if the receiver redirects off-origin.
+- **Bugfix:** `events.Emit` logs and skips an event whose record cannot be JSON-encoded, instead of publishing it with no data; a failed in-process publish no longer logs "event dropped" when other subscribers received it.
+
 ## v0.17.0 (2026-10-25)
 
 - **Security (behaviour change):** `Server.Execute` now runs on a copy of `Invocation.Auth` rather than the caller’s struct. A reused principal carried each invocation’s middleware enrichment into the next, so a role granted for one still opened a `RequireRole` gate for the next; nil `Claims` also panicked the first middleware to enrich it, uncaught. **Migrate:** code reading enrichment back out of its own `*AuthInfo` after `Execute` no longer sees it.

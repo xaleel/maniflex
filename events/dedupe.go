@@ -46,8 +46,8 @@ type DedupeReleaser interface {
 //	})
 //
 // The ID is claimed before the handler runs, so a concurrent delivery of the
-// same event is dropped rather than processed twice. If the handler then fails,
-// the claim is released so the retry can re-process it — see DedupeReleaser for
+// same event is dropped rather than processed twice. If the handler then fails
+// or panics, the claim is released so the retry can re-process it — see DedupeReleaser for
 // what happens with a store that cannot release.
 func Dedupe(store DedupeStore) func(Handler) Handler {
 	releaser, canRelease := store.(DedupeReleaser)
@@ -66,19 +66,35 @@ func Dedupe(store DedupeStore) func(Handler) Handler {
 			if seen {
 				return nil
 			}
-			handlerErr := next(ctx, e)
-			if handlerErr != nil && canRelease {
+			// Released from a defer so a panicking handler gives the claim back
+			// too. A panic unwinds straight through this frame — deliverOnce,
+			// one frame up, is what turns it into an error — so a release that
+			// ran only on a returned error left the claim held, and the retry
+			// the panic was promised was dropped as a duplicate and reported
+			// delivered (audit EVT-4).
+			//
+			// Nothing here recovers: the panic continues to deliverOnce with
+			// its frames intact, so its stack and OnPanic still point at the
+			// handler.
+			var handlerErr error
+			completed := false
+			defer func() {
+				if (completed && handlerErr == nil) || !canRelease {
+					return
+				}
 				// The claim was taken on entry but the event was not processed.
 				// Release it so the caller's retry is not mistaken for a
 				// duplicate. A failure to release is logged, not returned: the
-				// handler's own error is the one worth propagating.
+				// handler's own error (or panic) is the one worth propagating.
 				if relErr := releaser.Release(ctx, e.ID); relErr != nil {
 					slog.Default().Error("events: dedupe claim release failed; "+
 						"the event will be treated as processed and its retry dropped",
 						slog.String("id", e.ID),
 						slog.String("error", relErr.Error()))
 				}
-			}
+			}()
+			handlerErr = next(ctx, e)
+			completed = true
 			return handlerErr
 		}
 	}

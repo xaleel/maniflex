@@ -176,8 +176,21 @@ bus.Subscribe(ctx, events.Subscription{
         URL:    "https://partner.example.com/orders",
         Secret: os.Getenv("WEBHOOK_SECRET"),
     }),
+    DLQ: "webhook.failed",
 })
 ```
+
+A `2xx` delivers the event. A network error, `5xx`, `408` or `429` is retried
+(`MaxRetries` times in the handler, honouring `Retry-After`, then by the
+subscription). Any other answer — a `401` after a rotated secret, a `404` after
+a moved endpoint — is permanent: the event goes straight to the `DLQ`.
+
+A redirect to another origin is refused, because following it would send the
+signed body and every `Headers` entry wherever the receiver pointed. When URLs
+come from tenants, pass `HTTPClient` with a transport whose dialer refuses
+private addresses. Set `TimestampHeader` to sign `"<timestamp>.<body>"` so the
+receiver can refuse replays; `integration.WebhookReceiver` verifies that scheme
+when its `TimestampHeaderKey` names the same header.
 
 ## What we built
 

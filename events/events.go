@@ -15,6 +15,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -78,7 +79,20 @@ const (
 )
 
 // Handler processes a single event. Return nil to ack; non-nil to nack and retry.
+// Wrap ErrPermanent into the error to skip the remaining retries.
 type Handler func(ctx context.Context, e Event) error
+
+// ErrPermanent marks a handler failure that retrying cannot fix: a payload the
+// handler rejects, a webhook receiver answering 4xx. When a handler's error
+// satisfies errors.Is(err, ErrPermanent), DeliverWithRetry skips the attempts
+// it has left and goes straight to Subscription.DLQ — or, with no DLQ, drops
+// the event with an ERROR, as it does on exhaustion.
+//
+// Wrap it rather than returning it bare, so the cause survives:
+//
+//	return fmt.Errorf("%w: unknown invoice %s", events.ErrPermanent, id)
+//	return fmt.Errorf("%w: %w", events.ErrPermanent, err)
+var ErrPermanent = errors.New("events: permanent failure")
 
 // Subscription describes which events to consume and how to process them.
 type Subscription struct {
@@ -163,6 +177,9 @@ type SQLExecer interface {
 //     redeliver a message that fails deterministically, forever, so a bounded
 //     drop is the lesser harm. Set Subscription.DLQ to keep these.
 //
+// A handler error wrapping ErrPermanent ends the attempts early: the event is
+// dead-lettered, or dropped, exactly as on exhaustion.
+//
 // Not settled:
 //   - ctx was cancelled between attempts, so delivery was abandoned rather than
 //     decided. Acking here loses an event to a shutdown that happened to land
@@ -177,12 +194,19 @@ type SQLExecer interface {
 // logged rather than silently swallowed.
 func DeliverWithRetry(ctx context.Context, pub Publisher, sub Subscription, e Event) (settled bool) {
 	var lastErr error
+	attempts := 0
 	for attempt := 0; attempt <= sub.MaxRetry; attempt++ {
+		attempts++
 		err := deliverOnce(ctx, sub, e)
 		if err == nil {
 			return true
 		}
 		lastErr = err
+		// The handler says no retry can succeed, so spending the remaining
+		// attempts only delays the dead-letter (audit EVT-2).
+		if errors.Is(err, ErrPermanent) {
+			break
+		}
 		// WARN on each attempt that will be retried; the final failure is
 		// reported once by the exhaustion ERROR below. Without this a handler
 		// that fails every time would drop events in total silence (NFR-1).
@@ -218,11 +242,16 @@ func DeliverWithRetry(ctx context.Context, pub Publisher, sub Subscription, e Ev
 	if lastErr != nil {
 		errStr = lastErr.Error()
 	}
+	permanent := errors.Is(lastErr, ErrPermanent)
 	if sub.DLQ != "" {
-		slog.Default().Error("events: handler failed after all retries, dead-lettering",
+		msg := "events: handler failed after all retries, dead-lettering"
+		if permanent {
+			msg = "events: handler failed permanently, dead-lettering"
+		}
+		slog.Default().Error(msg,
 			slog.String("type", e.Type),
 			slog.String("id", e.ID),
-			slog.Int("attempts", sub.MaxRetry+1),
+			slog.Int("attempts", attempts),
 			slog.String("dlq_type", sub.DLQ),
 			slog.String("error", errStr))
 		dlq := e
@@ -246,10 +275,14 @@ func DeliverWithRetry(ctx context.Context, pub Publisher, sub Subscription, e Ev
 			return false
 		}
 	} else {
-		slog.Default().Error("events: handler failed after all retries, event dropped (no DLQ configured)",
+		msg := "events: handler failed after all retries, event dropped (no DLQ configured)"
+		if permanent {
+			msg = "events: handler failed permanently, event dropped (no DLQ configured)"
+		}
+		slog.Default().Error(msg,
 			slog.String("type", e.Type),
 			slog.String("id", e.ID),
-			slog.Int("attempts", sub.MaxRetry+1),
+			slog.Int("attempts", attempts),
 			slog.String("error", errStr))
 	}
 	// Dead-lettered, or deliberately dropped. Either way the event has been

@@ -335,9 +335,11 @@ each subscription adds to the per-event fan-out cost.
 The hub is single-process by design; cross-replica fan-out is the bus's job:
 
 - **inproc** (single binary) — one hub, all clients local.
-- **redis / nats / kafka** — every replica subscribes to the bus, so an event
+- **redis / nats** — every replica subscribes to the bus, so an event
   published anywhere reaches local clients on every replica. Pair with a sticky
   load balancer so each client stays on one replica (WebSocket affinity).
+- **kafka** — not supported. The hub subscribes to every event (`"*"`), and
+  `events/kafka` reads exact event types only, so `NewHub` returns its error.
 
 The hub does **not** create a consumer group per connection — per-client
 filtering happens server-side, downstream of one shared bus subscription, so

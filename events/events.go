@@ -106,7 +106,8 @@ type Subscription struct {
 
 	// Patterns is a list of glob-style event Type patterns.
 	// "invoice.*" matches "invoice.created", "invoice.updated", etc.
-	// Translated to broker-native filters where supported.
+	// Translated to broker-native filters where supported. events/kafka
+	// accepts exact types only, and refuses a wildcard or an empty list.
 	Patterns []string
 
 	// Handler is called for each matching event.

@@ -4,8 +4,10 @@
 // (e.g. "invoice.created"). The event Subject is used as the partition key
 // for consistent ordering of records related to the same entity.
 //
-// Consumer groups provide at-least-once delivery. Pattern matching is done
-// client-side after reading from matching topics.
+// Consumer groups provide at-least-once delivery. A subscription reads one
+// topic per event type it lists. There is no topic that receives every event,
+// so Subscribe refuses wildcard patterns and an empty Patterns; see
+// Bus.Subscribe.
 //
 // # Connecting securely
 //
@@ -26,12 +28,14 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
-	"path"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	kafkago "github.com/segmentio/kafka-go"
@@ -91,7 +95,25 @@ type Bus struct {
 	dialer        *kafkago.Dialer
 	writer        *kafkago.Writer
 	ensuredTopics sync.Map // topic string → struct{}
+
+	// newReader builds a subscription's consumer-group reader: kafka-go's,
+	// except in tests, which have no broker.
+	newReader func(kafkago.ReaderConfig) reader
+
+	// held is the set of topic and consumer-group pairs read by running
+	// subscriptions, so a second one in the same group is refused.
+	mu   sync.Mutex
+	held map[string]bool
 }
+
+// reader is the part of *kafkago.Reader a consumer uses.
+type reader interface {
+	FetchMessage(ctx context.Context) (kafkago.Message, error)
+	CommitMessages(ctx context.Context, msgs ...kafkago.Message) error
+	Close() error
+}
+
+func newKafkaReader(cfg kafkago.ReaderConfig) reader { return kafkago.NewReader(cfg) }
 
 // New creates a Kafka Bus. brokers is a list of bootstrap broker addresses
 // ("localhost:9092"). prefix is prepended to topic names with a dot separator
@@ -139,7 +161,7 @@ func New(brokers []string, prefix string, cfgs ...Config) *Bus {
 		// Topic is intentionally empty: each Message.Topic is used instead,
 		// allowing the single writer to route to any topic.
 	})
-	return &Bus{brokers: brokers, prefix: prefix, cfg: cfg, dialer: dialer, writer: w}
+	return &Bus{brokers: brokers, prefix: prefix, cfg: cfg, dialer: dialer, writer: w, newReader: newKafkaReader}
 }
 
 func (b *Bus) topic(eventType string) string {
@@ -188,14 +210,28 @@ func (b *Bus) PublishBatch(ctx context.Context, es []events.Event) error {
 	return b.writer.WriteMessages(ctx, msgs...)
 }
 
-// Subscribe starts one consumer-group reader per pattern and delivers matching
-// events to sub.Handler. Each pattern maps to a topic (exact or prefix-based).
-// Wildcard "*" subscribes to all topics by reading from the first available topic.
+// Subscribe starts one consumer-group reader per event type in sub.Patterns
+// and delivers its events to sub.Handler.
 //
-// Note: Kafka does not support server-side topic pattern matching. Patterns are
-// resolved to explicit topic names; "*" reads from a hub topic "prefix.*" that
-// receives every event. Use explicit patterns for production workloads.
+// Each pattern must be an exact event type, read from that type's topic:
+// "invoice.created" reads "myapp.invoice.created". Publish writes each event
+// to its type's topic only, so no topic receives every event. A pattern with a
+// wildcard (*, ?, [) and an empty Patterns, which mean "several types" and
+// "every event" on the other adapters, are refused with an error rather than
+// reading a topic nothing publishes to.
+//
+// Subscriptions with the same Group on the same topic share its partitions,
+// each receiving part of the events: what replicas of one service want, and
+// not what two handlers want. Subscribe returns an error when a subscription
+// already running on this Bus reads one of the same topics in the same Group;
+// give each handler its own Group, or raise Concurrency for more parallelism
+// in one. The pair is free again once Cancel returns or ctx has ended.
+// Subscriptions in other processes are not visible here.
 func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Cancel, error) {
+	topics, err := b.subscriptionTopics(sub.Patterns)
+	if err != nil {
+		return nil, err
+	}
 	if sub.Concurrency <= 0 {
 		sub.Concurrency = 1
 	}
@@ -208,33 +244,35 @@ func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Ca
 	if sub.Group == "" {
 		sub.Group = "default"
 	}
-	if len(sub.Patterns) == 0 {
-		sub.Patterns = []string{"*"}
+	release, err := b.hold(topics, sub.Group)
+	if err != nil {
+		return nil, err
 	}
 
 	cctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
+	// The last reader to close releases the hold, before its wg.Done, so the
+	// pair is free by the time Cancel returns. Closing first lets the reader
+	// leave the consumer group before a successor can join it.
+	var running atomic.Int32
+	running.Store(int32(len(topics)))
 
-	for _, pattern := range sub.Patterns {
-		pattern := pattern
-		topic := b.topic(pattern)
-		if pattern == "*" {
-			topic = b.topic("*") // hub topic
-		}
-
-		r := kafkago.NewReader(kafkago.ReaderConfig{
+	for _, topic := range topics {
+		r := b.newReader(kafkago.ReaderConfig{
 			Brokers: b.brokers,
 			GroupID: sub.Group,
 			Topic:   topic,
 			Dialer:  b.dialer,
 		})
-
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer r.Close()
-			b.runConsumer(cctx, r, sub)
-		}()
+		wg.Go(func() {
+			defer func() {
+				_ = r.Close()
+				if running.Add(-1) == 0 {
+					release()
+				}
+			}()
+			b.runConsumer(cctx, r, topic, sub)
+		})
 	}
 
 	return func() {
@@ -243,7 +281,60 @@ func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Ca
 	}, nil
 }
 
-func (b *Bus) runConsumer(ctx context.Context, r *kafkago.Reader, sub events.Subscription) {
+// subscriptionTopics returns the topics a subscription reads, one per distinct
+// event type, or an error for patterns this adapter cannot serve. The
+// wildcards are path.Match's, which the other adapters filter with.
+func (b *Bus) subscriptionTopics(patterns []string) ([]string, error) {
+	if len(patterns) == 0 {
+		return nil, errors.New("kafka: Subscribe needs Patterns: Kafka has no topic that receives every event, " +
+			"so list the event types to read")
+	}
+	seen := make(map[string]bool, len(patterns))
+	topics := make([]string, 0, len(patterns))
+	for _, p := range patterns {
+		if strings.ContainsAny(p, "*?[") {
+			return nil, fmt.Errorf("kafka: pattern %q has a wildcard: Kafka reads one topic per event type "+
+				"and has no topic that receives every event, so list the exact event types", p)
+		}
+		if t := b.topic(p); !seen[t] {
+			seen[t] = true
+			topics = append(topics, t)
+		}
+	}
+	return topics, nil
+}
+
+// hold records that a subscription reads topics as group, or refuses when one
+// already running on this Bus reads any of them in the same group: Kafka
+// would split the partitions between the two, and each handler would see only
+// part of the events. release frees the pairs.
+func (b *Bus) hold(topics []string, group string) (release func(), err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.held == nil {
+		b.held = make(map[string]bool)
+	}
+	for _, t := range topics {
+		if b.held[t+"\x00"+group] {
+			return nil, fmt.Errorf("kafka: a subscription on this Bus already reads topic %q as consumer group %q; "+
+				"a second one in the same group would receive only part of its events, so give it its own Group",
+				t, group)
+		}
+	}
+	for _, t := range topics {
+		b.held[t+"\x00"+group] = true
+	}
+	return func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		for _, t := range topics {
+			delete(b.held, t+"\x00"+group)
+		}
+	}, nil
+}
+
+func (b *Bus) runConsumer(ctx context.Context, r reader, topic string, sub events.Subscription) {
+	drops := newDiscards()
 	sem := make(chan struct{}, sub.Concurrency)
 	var wg sync.WaitGroup
 
@@ -271,7 +362,7 @@ func (b *Bus) runConsumer(ctx context.Context, r *kafkago.Reader, sub events.Sub
 				return
 			}
 			attempt, delay, escalate := bo.Next()
-			logReadFailure(r.Config().Topic, attempt, delay, escalate, err)
+			logReadFailure(topic, attempt, delay, escalate, err)
 			if !bo.Wait(ctx, delay) {
 				wg.Wait()
 				return
@@ -286,12 +377,24 @@ func (b *Bus) runConsumer(ctx context.Context, r *kafkago.Reader, sub events.Sub
 		// later commit would wait behind.
 		tracker.track(msg)
 
+		// Skipped messages are committed, so a poison message cannot stall its
+		// partition, and logged, so a producer that changed the envelope or a
+		// foreign writer on the topic is visible rather than a consumer that
+		// looks healthy while discarding everything.
 		var e events.Event
 		if err := json.Unmarshal(msg.Value, &e); err != nil {
+			drops.undecodable.report("events: kafka message could not be decoded, discarding it",
+				slog.String("topic", msg.Topic), slog.String("group", sub.Group),
+				slog.Int("partition", msg.Partition), slog.Int64("offset", msg.Offset),
+				slog.String("error", err.Error()))
 			commit(msg)
 			continue
 		}
-		if !matchesAny(sub.Patterns, e.Type) {
+		if !slices.Contains(sub.Patterns, e.Type) {
+			drops.foreign.report("events: kafka message does not match the subscription's patterns, discarding it",
+				slog.String("topic", msg.Topic), slog.String("group", sub.Group),
+				slog.Int("partition", msg.Partition), slog.Int64("offset", msg.Offset),
+				slog.String("type", e.Type))
 			commit(msg)
 			continue
 		}
@@ -415,16 +518,4 @@ func (b *Bus) createTopic(ctx context.Context, topic string) error {
 		return fmt.Errorf("kafka: create topic %q: %w", topic, err)
 	}
 	return nil
-}
-
-func matchesAny(patterns []string, eventType string) bool {
-	for _, p := range patterns {
-		if p == "*" {
-			return true
-		}
-		if ok, _ := path.Match(p, eventType); ok {
-			return true
-		}
-	}
-	return false
 }

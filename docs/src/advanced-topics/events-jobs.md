@@ -101,10 +101,10 @@ bus.Subscribe(ctx, events.Subscription{Group: "billing", Patterns: []string{"inv
 bus.Subscribe(ctx, events.Subscription{Group: "audit", Patterns: []string{"*"}, Handler: audit})
 ```
 
-`events/redis` returns an error from `Subscribe` when a subscription already
-running on the same bus reads one of the same streams in the same `Group`. It
-cannot see other processes, so two services sharing a key prefix and a `Group`
-still split each other's events. For more parallelism in one process, raise
+`events/redis` and `events/kafka` return an error from `Subscribe` when a
+subscription already running on the same bus reads one of the same streams or
+topics in the same `Group`. They cannot see other processes, so two services
+sharing a prefix and a `Group` still split each other's events. For more parallelism in one process, raise
 `Concurrency` rather than subscribing twice.
 
 For WebSocket fan-out, connect a `realtime.Hub` to the bus — see
@@ -390,6 +390,16 @@ prefetch window does not.
 > burying the logs. The wait honours the context, so shutdown no longer blocks
 > behind it. An idle stream is not a failure and does not advance the backoff.
 > The policy is `events.ReadBackoff` if you need the same behaviour elsewhere.
+
+> **`events/kafka` reads exact event types only, and reports what it
+> discards.** Each pattern names one type, read from that type's topic. The
+> publisher writes each event to its own type's topic and nowhere else, so
+> there is no topic a wildcard could read: `Subscribe` refuses a pattern with
+> `*`, `?` or `[`, and an empty `Patterns`, with an error. List the types
+> instead. This is also why a `realtime.Hub`, which subscribes to `"*"`,
+> cannot run on Kafka. A message that will not decode, or whose type the
+> subscription does not list, is still committed and skipped, but logged at
+> WARN: the first at once, then at most one line a minute with a count.
 
 > **`events/kafka` connects in plaintext unless told otherwise.** Set
 > `Config.TLS` and `Config.SASL` — build the mechanism with kafka-go's own

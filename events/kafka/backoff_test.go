@@ -5,11 +5,10 @@ package kafka
 // and the loop logged nothing at all, so a consumer that could not reach the
 // broker was indistinguishable from one with nothing to consume.
 //
-// Unlike the Redis adapter, this one has no seam: kafkago.Reader is a concrete
-// type constructed inside Subscribe, so runConsumer cannot be exercised without
-// a broker. What is reachable is the reporting half, which is where the
-// behaviour choice lives — WARN per retry, ERROR exactly once when a run of
-// failures stops looking transient.
+// These drive the reporting half, which is where the behaviour choice lives —
+// WARN per retry, ERROR exactly once when a run of failures stops looking
+// transient. The loop itself is reachable through Bus.newReader; see
+// TestReadFailure_NamesTheTopic.
 //
 //	go test ./events/kafka/... -run TestReadBackoff
 

@@ -26,9 +26,11 @@ package nats
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	natsclient "github.com/nats-io/nats.go"
 
@@ -142,23 +144,54 @@ type recordedSub struct {
 	durable string
 }
 
-type fakeSubscription struct{ unsubscribed bool }
-
-func (f *fakeSubscription) Unsubscribe() error { f.unsubscribed = true; return nil }
-
-type fakeOps struct {
-	mu   sync.Mutex
-	got  []recordedSub
-	subs []*fakeSubscription
-	cbs  []natsclient.MsgHandler
-	err  error
+type fakeSubscription struct {
+	mu           sync.Mutex
+	unsubscribed bool
 }
 
-func (f *fakeOps) QueueSubscribe(subject, queue, durable string, cb natsclient.MsgHandler) (jsSubscription, error) {
+func (f *fakeSubscription) Unsubscribe() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.unsubscribed = true
+	return nil
+}
+
+func (f *fakeSubscription) isUnsubscribed() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.unsubscribed
+}
+
+type fakeOps struct {
+	mu        sync.Mutex
+	got       []recordedSub
+	subs      []*fakeSubscription
+	cbs       []func(delivery)
+	err       error         // returned by Bind
+	failOn    string        // a subject Bind refuses
+	ensureErr error         // returned by EnsureConsumer
+	ackWait   time.Duration // reported by EnsureConsumer
+	ensured   []string      // durables passed to EnsureConsumer
+}
+
+func (f *fakeOps) EnsureConsumer(_, _, durable string) (string, time.Duration, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ensureErr != nil {
+		return "", 0, f.ensureErr
+	}
+	f.ensured = append(f.ensured, durable)
+	return "events", f.ackWait, nil
+}
+
+func (f *fakeOps) Bind(_, subject, queue, durable string, cb func(delivery)) (jsSubscription, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.err != nil {
 		return nil, f.err
+	}
+	if subject == f.failOn {
+		return nil, errors.New("bind refused")
 	}
 	f.got = append(f.got, recordedSub{subject: subject, queue: queue, durable: durable})
 	s := &fakeSubscription{}
@@ -167,11 +200,11 @@ func (f *fakeOps) QueueSubscribe(subject, queue, durable string, cb natsclient.M
 	return s, nil
 }
 
-// onlyHandler returns the single dispatch callback Subscribe registered, so a
+// onlyDispatch returns the single dispatch callback Subscribe registered, so a
 // test can drive it the way nats.go does. Recorded rather than reconstructed:
 // the callback is the whole of the delivery path, and it is otherwise reachable
 // only through a live server.
-func (f *fakeOps) onlyHandler(t *testing.T) natsclient.MsgHandler {
+func (f *fakeOps) onlyDispatch(t *testing.T) func(delivery) {
 	t.Helper()
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -179,6 +212,14 @@ func (f *fakeOps) onlyHandler(t *testing.T) natsclient.MsgHandler {
 		t.Fatalf("%d dispatch callbacks registered, want 1", len(f.cbs))
 	}
 	return f.cbs[0]
+}
+
+// onlyHandler is onlyDispatch for a test feeding nats.go messages. They are
+// unbound, so acknowledging them is an error the adapter ignores.
+func (f *fakeOps) onlyHandler(t *testing.T) natsclient.MsgHandler {
+	t.Helper()
+	cb := f.onlyDispatch(t)
+	return func(m *natsclient.Msg) { cb(natsDelivery{m}) }
 }
 
 func (f *fakeOps) recorded() []recordedSub {
@@ -338,7 +379,7 @@ func TestSubscribe_CancelUnsubscribesAll(t *testing.T) {
 	ops.mu.Lock()
 	defer ops.mu.Unlock()
 	for i, s := range ops.subs {
-		if !s.unsubscribed {
+		if !s.isUnsubscribed() {
 			t.Errorf("subscription %d was left open after Cancel", i)
 		}
 	}

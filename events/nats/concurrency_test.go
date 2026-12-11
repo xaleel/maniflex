@@ -163,7 +163,14 @@ func TestDispatch_CancelReleasesAWaitingCallback(t *testing.T) {
 		close(returned)
 	}()
 
-	cancel()
+	// Cancel waits for the running handler, which here ignores its context, so
+	// it is called aside: the waiting callback must be freed by the
+	// cancellation itself, not by the handler finishing.
+	cancelled := make(chan struct{})
+	go func() {
+		cancel()
+		close(cancelled)
+	}()
 
 	select {
 	case <-returned:
@@ -171,5 +178,11 @@ func TestDispatch_CancelReleasesAWaitingCallback(t *testing.T) {
 		t.Fatal("a dispatch callback waiting for a slot did not return when the " +
 			"subscription was cancelled: nats.go delivers this subscription from one " +
 			"goroutine, so it stays blocked for the life of the process")
+	}
+	release <- struct{}{}
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Cancel did not return after the handler finished")
 	}
 }

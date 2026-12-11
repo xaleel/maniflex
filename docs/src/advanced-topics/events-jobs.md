@@ -101,9 +101,9 @@ bus.Subscribe(ctx, events.Subscription{Group: "billing", Patterns: []string{"inv
 bus.Subscribe(ctx, events.Subscription{Group: "audit", Patterns: []string{"*"}, Handler: audit})
 ```
 
-`events/redis` and `events/kafka` return an error from `Subscribe` when a
-subscription already running on the same bus reads one of the same streams or
-topics in the same `Group`. They cannot see other processes, so two services
+`events/redis`, `events/kafka` and `events/nats` return an error from
+`Subscribe` when a subscription already running on the same bus reads one of
+the same streams, topics or subjects in the same `Group`. They cannot see other processes, so two services
 sharing a prefix and a `Group` still split each other's events. For more parallelism in one process, raise
 `Concurrency` rather than subscribing twice.
 
@@ -501,6 +501,26 @@ prefetch window does not.
 > which may replay retained events. Drain the old consumers before upgrading a
 > busy deployment, then remove them (`nats consumer ls <stream>`, `nats consumer
 > rm`).
+
+> **NATS durables outlive their subscriptions, and a message is acknowledged
+> after it is handled.** The adapter creates each durable itself and binds to
+> it. nats.go deletes a consumer it created on `Unsubscribe` and `Drain`, so
+> `Cancel` and `Close` used to delete the durable: the next start replayed the
+> whole retained stream, and when the replica that created it stopped, the
+> other replicas went quiet. Durables now stay, with their position, until you
+> remove them (`nats consumer rm`). To change `AckWait` or `MaxAckPending`, edit
+> the durable on the server; the adapter binds to it as it is.
+>
+> Acknowledgement waits for the delivery to settle. Before, nats.go acked each
+> message as soon as its handler started, so a crash or a failed dead-letter
+> lost it. A handler still running tells the server so every half `AckWait`,
+> so it is not redelivered to another replica mid-run. `Cancel` returns once
+> the in-flight handlers have, a subscription also stops when its context ends,
+> and `Close` waits for the connection's drain, up to its `DrainTimeout`,
+> instead of cutting it short. A message that will not decode, or whose type
+> the subscription does not match, is still acknowledged and skipped, but
+> logged at WARN: the first at once, then at most one line a minute with a
+> count.
 
 ---
 

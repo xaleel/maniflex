@@ -20,12 +20,23 @@
 // MaxAckPending stops the server sending. Size Concurrency for the work, not
 // for the arrival rate.
 //
-// This adapter does not set MaxAckPending, so the ceiling on undelivered work
-// is whatever the server default or a pre-existing durable imposes — a number
-// this code neither chooses nor knows. Setting it here would refuse to bind to
-// every durable created by an earlier version, because nats.go compares the
-// requested consumer config against the existing one and rejects a mismatch.
-// Set it yourself on the consumer if the default does not suit.
+// This adapter does not set MaxAckPending or AckWait, so the server defaults
+// apply to a durable it creates. To choose them, edit the durable on the server
+// (`nats consumer edit`): it outlives the subscription, and the adapter binds to
+// an existing durable as it is.
+//
+// # Durables and acknowledgement
+//
+// The adapter creates each durable itself and binds to it, so Cancel, Close
+// and a replica going away leave it, with its acknowledgement position, on the
+// server. nats.go deletes a consumer it created on Unsubscribe and Drain, which
+// is what happened before. Remove a durable you no longer need with
+// `nats consumer rm`.
+//
+// A message is acknowledged once its delivery settles, not when the handler
+// starts. While the handler runs, the adapter reports progress every half
+// AckWait, so the server does not redeliver the message to another member
+// mid-run.
 //
 // # Durable names changed
 //
@@ -51,7 +62,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"path"
 	"strings"
 	"sync"
@@ -67,23 +80,98 @@ type jsSubscription interface {
 	Unsubscribe() error
 }
 
-// jsOps is the seam over the one JetStream call Subscribe makes.
+// jsOps is the seam over the JetStream calls Subscribe makes.
 //
-// It exists to make the call's arguments assertable. The durable name and the
+// It exists to make the calls' arguments assertable. The durable name and the
 // queue group are otherwise buried in nats.go's SubOpt values, whose only
 // method is unexported — so from outside that package there is no way to read
 // back what was requested, and the two things most worth testing here are
 // exactly which durable name and which queue group were used.
 type jsOps interface {
-	QueueSubscribe(subject, queue, durable string, cb natsclient.MsgHandler) (jsSubscription, error)
+	// EnsureConsumer creates the durable push consumer for subject unless it
+	// exists, and returns the stream holding it and its AckWait.
+	EnsureConsumer(subject, queue, durable string) (stream string, ackWait time.Duration, err error)
+	// Bind subscribes to an existing durable as a member of queue.
+	Bind(stream, subject, queue, durable string, cb func(delivery)) (jsSubscription, error)
+}
+
+// delivery is the part of a JetStream message the dispatch uses, so a test can
+// see what is acknowledged without a server.
+type delivery interface {
+	data() []byte
+	subject() string
+	// seq is the message's stream sequence, or 0 if it has none.
+	seq() uint64
+	ack() error
+	inProgress() error
+}
+
+type natsDelivery struct{ m *natsclient.Msg }
+
+func (d natsDelivery) data() []byte      { return d.m.Data }
+func (d natsDelivery) subject() string   { return d.m.Subject }
+func (d natsDelivery) ack() error        { return d.m.Ack() }
+func (d natsDelivery) inProgress() error { return d.m.InProgress() }
+
+func (d natsDelivery) seq() uint64 {
+	if md, err := d.m.Metadata(); err == nil {
+		return md.Sequence.Stream
+	}
+	return 0
 }
 
 // jetStreamOps is the production jsOps, backed by a real JetStreamContext.
-type jetStreamOps struct{ js natsclient.JetStreamContext }
+type jetStreamOps struct {
+	nc *natsclient.Conn
+	js natsclient.JetStreamContext
+}
 
-func (o jetStreamOps) QueueSubscribe(subject, queue, durable string, cb natsclient.MsgHandler) (jsSubscription, error) {
-	ns, err := o.js.QueueSubscribe(subject, queue, cb,
-		natsclient.Durable(durable),
+// EnsureConsumer creates the consumer itself rather than letting
+// QueueSubscribe do it: nats.go deletes a consumer it created on Unsubscribe
+// and Drain, so Cancel and Close removed the durable and its acknowledgement
+// position, and the replica that created it took it from every other replica
+// bound to it (audit EVT-9).
+//
+// The config is the one nats.go gives a consumer it creates, so durables made
+// by earlier versions are reused as they are. The stream is looked up by
+// subject, as nats.go did, rather than taken from New's stream argument, which
+// no earlier version used.
+func (o jetStreamOps) EnsureConsumer(subject, queue, durable string) (string, time.Duration, error) {
+	stream, err := o.js.StreamNameBySubject(subject)
+	if err != nil {
+		return "", 0, err
+	}
+	info, err := o.js.ConsumerInfo(stream, durable)
+	if errors.Is(err, natsclient.ErrConsumerNotFound) {
+		info, err = o.js.AddConsumer(stream, &natsclient.ConsumerConfig{
+			Durable:        durable,
+			DeliverSubject: o.nc.NewInbox(),
+			DeliverGroup:   queue,
+			FilterSubject:  subject,
+			DeliverPolicy:  natsclient.DeliverAllPolicy,
+			AckPolicy:      natsclient.AckExplicitPolicy,
+			ReplayPolicy:   natsclient.ReplayInstantPolicy,
+		})
+		var apiErr *natsclient.APIError
+		if errors.As(err, &apiErr) && (apiErr.ErrorCode == natsclient.JSErrCodeConsumerAlreadyExists ||
+			apiErr.ErrorCode == natsclient.JSErrCodeConsumerNameExists) {
+			// Another replica created it since the lookup.
+			info, err = o.js.ConsumerInfo(stream, durable)
+		}
+	}
+	if err != nil {
+		return "", 0, err
+	}
+	return stream, info.Config.AckWait, nil
+}
+
+// Bind subscribes with ManualAck: without it nats.go acknowledges each message
+// as soon as the callback returns, which is as soon as the handler goroutine
+// starts, so a crash or a failed dead-letter lost the event.
+func (o jetStreamOps) Bind(stream, subject, queue, durable string, cb func(delivery)) (jsSubscription, error) {
+	ns, err := o.js.QueueSubscribe(subject, queue, func(m *natsclient.Msg) { cb(natsDelivery{m}) },
+		natsclient.Bind(stream, durable),
+		natsclient.ManualAck(),
 		natsclient.AckExplicit(),
 	)
 	if err != nil {
@@ -98,6 +186,11 @@ type Bus struct {
 	js     natsclient.JetStreamContext
 	ops    jsOps
 	stream string // JetStream stream name
+
+	// held is the set of durables bound by running subscriptions, so a second
+	// one in the same group on the same subject is refused.
+	mu   sync.Mutex
+	held map[string]bool
 }
 
 // New creates a NATS JetStream Bus. stream is the name of a JetStream stream
@@ -121,7 +214,7 @@ func New(nc *natsclient.Conn, stream string) (*Bus, error) {
 	if err != nil {
 		return nil, fmt.Errorf("nats: jetstream context: %w", err)
 	}
-	return &Bus{nc: nc, js: js, ops: jetStreamOps{js: js}, stream: stream}, nil
+	return &Bus{nc: nc, js: js, ops: jetStreamOps{nc: nc, js: js}, stream: stream}, nil
 }
 
 // Publish publishes e to the JetStream subject derived from e.Type.
@@ -146,10 +239,31 @@ func (b *Bus) PublishBatch(ctx context.Context, es []events.Event) error {
 	return nil
 }
 
-// Subscribe creates a JetStream push-based durable consumer for each pattern
-// in sub.Patterns and delivers matching events to sub.Handler.
-// Pattern "invoice.*" maps to JetStream subject filter "invoice.*".
-// Pattern "*" maps to ">".
+// Subscribe binds a JetStream push consumer for each distinct subject in
+// sub.Patterns and delivers matching events to sub.Handler. Pattern
+// "invoice.*" maps to the subject filter "invoice.>", and "*" to ">".
+//
+// Each (Group, subject) pair has its own durable consumer, which the adapter
+// creates if it does not exist and then binds to, so it outlives the
+// subscription: Cancel, Close and a replica going away leave it, with its
+// acknowledgement position, on the server, and the next Subscribe resumes from
+// there. A durable created beforehand with the same name is used as it is.
+//
+// Subscriptions with the same Group on the same subject share its durable,
+// each receiving part of the events: what replicas of one service want, and
+// not what two handlers want. Subscribe returns an error when a subscription
+// already running on this Bus uses the same durable; give each handler its own
+// Group, or raise Concurrency for more parallelism in one. Subscriptions in
+// other processes are not visible here.
+//
+// A message is acknowledged once its delivery settles (handled, dead-lettered
+// or deliberately dropped). While the handler runs, the adapter tells the
+// server every half AckWait that it is still working, so a slow handler is not
+// redelivered to another member mid-run. An unsettled message is redelivered
+// on AckWait.
+//
+// The subscription stops when Cancel is called or ctx ends. Cancel returns once
+// the in-flight handlers have, which see their context cancelled.
 func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Cancel, error) {
 	if sub.Concurrency <= 0 {
 		sub.Concurrency = 1
@@ -167,84 +281,244 @@ func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Ca
 		sub.Patterns = []string{"*"}
 	}
 
-	var (
-		subs []jsSubscription
-		mu   sync.Mutex
-	)
-	cctx, cancel := context.WithCancel(ctx)
-	sem := make(chan struct{}, sub.Concurrency)
-
 	// The queue group is what makes Group mean on NATS what it already means on
 	// Kafka and Redis. A durable consumer with no deliver group accepts exactly
 	// one bound subscription, so a second replica was refused outright with
 	// "consumer is already bound to a subscription" (audit EV-15).
 	queue := sanitise(sub.Group)
 
+	// One consumer per distinct subject: "invoice.*" and "invoice.>" have the
+	// same filter, and binding its durable twice would only add a member.
+	var subjects, durables []string
+	seen := make(map[string]bool, len(sub.Patterns))
 	for _, pattern := range sub.Patterns {
 		subject := patternToSubject(pattern)
-		durable := durableName(sub.Group, subject)
-
-		ns, err := b.ops.QueueSubscribe(subject, queue, durable, func(msg *natsclient.Msg) {
-			var e events.Event
-			if err := json.Unmarshal(msg.Data, &e); err != nil {
-				msg.Ack()
-				return
-			}
-			if !matchesAny(sub.Patterns, e.Type) {
-				msg.Ack()
-				return
-			}
-			// Take the slot before spawning, never inside the goroutine.
-			// nats.go invokes this callback serially from one goroutine per
-			// subscription, so blocking here is how an async subscriber
-			// declines more work; and because the message stays unacked while
-			// we wait, the consumer's MaxAckPending eventually stops the server
-			// sending too. Spawning first bounded only how many handlers *ran*
-			// — every message past the limit became a goroutine parked on the
-			// semaphore holding its own decoded event, and nothing capped how
-			// many of those accumulated (audit C3). events/redis and the
-			// in-process bus already take the slot first.
-			select {
-			case sem <- struct{}{}:
-			case <-cctx.Done():
-				// Cancelled while waiting. Return without acking, so the
-				// message is redelivered rather than dropped. Waiting on a slot
-				// that will never free would wedge this subscription's delivery
-				// goroutine for the life of the process.
-				return
-			}
-			go func() {
-				defer func() { <-sem }()
-				// Acknowledge only what was settled; an unacked message comes
-				// back on AckWait rather than being lost (audit C5).
-				if events.DeliverWithRetry(cctx, b, sub, e) {
-					msg.Ack()
-				}
-			}()
-		})
-		if err != nil {
-			cancel()
-			return nil, fmt.Errorf("nats: subscribe %q: %w", subject, err)
+		if !seen[subject] {
+			seen[subject] = true
+			subjects = append(subjects, subject)
+			durables = append(durables, durableName(sub.Group, subject))
 		}
-		mu.Lock()
-		subs = append(subs, ns)
-		mu.Unlock()
+	}
+	release, err := b.hold(durables, sub.Group)
+	if err != nil {
+		return nil, err
 	}
 
-	return func() {
-		cancel()
-		mu.Lock()
-		for _, s := range subs {
-			_ = s.Unsubscribe()
+	cctx, cancel := context.WithCancel(ctx)
+	c := &consumer{
+		bus:   b,
+		sub:   sub,
+		ctx:   cctx,
+		sem:   make(chan struct{}, sub.Concurrency),
+		drops: newDiscards(),
+	}
+	var (
+		subs []jsSubscription
+		once sync.Once
+	)
+	stop := func() {
+		once.Do(func() {
+			cancel()
+			c.mu.Lock()
+			c.stopped = true
+			c.mu.Unlock()
+			for _, s := range subs {
+				_ = s.Unsubscribe()
+			}
+			c.handlers.Wait()
+			release()
+		})
+	}
+
+	for i, subject := range subjects {
+		durable := durables[i]
+		stream, ackWait, err := b.ops.EnsureConsumer(subject, queue, durable)
+		if err == nil {
+			var ns jsSubscription
+			ns, err = b.ops.Bind(stream, subject, queue, durable, func(d delivery) {
+				c.dispatch(d, durable, ackWait)
+			})
+			if err == nil {
+				subs = append(subs, ns)
+				continue
+			}
 		}
-		mu.Unlock()
+		stop()
+		return nil, fmt.Errorf("nats: subscribe %q: %w", subject, err)
+	}
+
+	// Registered last, so a ctx that has already ended stops a subscription
+	// whose every member is in subs.
+	context.AfterFunc(cctx, stop)
+	return stop, nil
+}
+
+// hold records that a subscription binds durables, or refuses when one already
+// running on this Bus binds any of them: the two would split the durable's
+// messages, and each handler would see only part of the events. release frees
+// them.
+func (b *Bus) hold(durables []string, group string) (release func(), err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.held == nil {
+		b.held = make(map[string]bool)
+	}
+	for _, d := range durables {
+		if b.held[d] {
+			return nil, fmt.Errorf("nats: a subscription on this Bus already binds durable consumer %q (group %q); "+
+				"a second one in the same group would receive only part of its events, so give it its own Group",
+				d, group)
+		}
+	}
+	for _, d := range durables {
+		b.held[d] = true
+	}
+	return func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		for _, d := range durables {
+			delete(b.held, d)
+		}
 	}, nil
 }
 
-// Close drains and closes the NATS connection.
+// consumer is one Subscribe call's delivery state, shared by its subjects.
+type consumer struct {
+	bus   *Bus
+	sub   events.Subscription
+	ctx   context.Context
+	sem   chan struct{}
+	drops *discards
+
+	// stopped is set under mu before handlers is waited on, so no handler is
+	// added once the wait has begun.
+	mu       sync.Mutex
+	stopped  bool
+	handlers sync.WaitGroup
+}
+
+// dispatch is the JetStream callback. nats.go calls it serially, one goroutine
+// per subject.
+func (c *consumer) dispatch(d delivery, durable string, ackWait time.Duration) {
+	// Skipped messages are acknowledged, so they are not redelivered forever,
+	// and logged, so a producer that changed the envelope or a foreign writer
+	// on the subject is visible rather than a consumer that looks healthy while
+	// discarding everything.
+	var e events.Event
+	if err := json.Unmarshal(d.data(), &e); err != nil {
+		c.drops.undecodable.report("events: nats message could not be decoded, discarding it",
+			slog.String("subject", d.subject()), slog.String("group", c.sub.Group),
+			slog.String("durable", durable), slog.Uint64("stream_seq", d.seq()),
+			slog.String("error", err.Error()))
+		_ = d.ack()
+		return
+	}
+	if !matchesAny(c.sub.Patterns, e.Type) {
+		c.drops.foreign.report("events: nats message does not match the subscription's patterns, discarding it",
+			slog.String("subject", d.subject()), slog.String("group", c.sub.Group),
+			slog.String("durable", durable), slog.Uint64("stream_seq", d.seq()),
+			slog.String("type", e.Type))
+		_ = d.ack()
+		return
+	}
+	// Take the slot before spawning, never inside the goroutine. Blocking here
+	// is how an async subscriber declines more work; and because the message
+	// stays unacked while we wait, the consumer's MaxAckPending eventually
+	// stops the server sending too. Spawning first bounded only how many
+	// handlers *ran* — every message past the limit became a goroutine parked
+	// on the semaphore holding its own decoded event, and nothing capped how
+	// many of those accumulated (audit C3). events/redis and the in-process bus
+	// already take the slot first.
+	select {
+	case c.sem <- struct{}{}:
+	case <-c.ctx.Done():
+		// Cancelled while waiting. Return without acking, so the message is
+		// redelivered rather than dropped. Waiting on a slot that will never
+		// free would wedge this subscription's delivery goroutine for the life
+		// of the process.
+		return
+	}
+	c.mu.Lock()
+	if c.stopped || c.ctx.Err() != nil {
+		c.mu.Unlock()
+		<-c.sem
+		return
+	}
+	c.handlers.Add(1)
+	c.mu.Unlock()
+
+	go func() {
+		defer func() {
+			<-c.sem
+			c.handlers.Done()
+		}()
+		stopKeepAlive := keepAlive(d, ackWait)
+		settled := events.DeliverWithRetry(c.ctx, c.bus, c.sub, e)
+		stopKeepAlive()
+		// Acknowledge only what was settled; an unacked message comes back on
+		// AckWait rather than being lost (audit C5).
+		if settled {
+			_ = d.ack()
+		}
+	}()
+}
+
+// defaultAckWait is the server's AckWait when a consumer does not set one.
+const defaultAckWait = 30 * time.Second
+
+// keepAlive reports d as in progress every half ackWait until stop is called,
+// which resets the server's redelivery timer: a handler that runs, or waits
+// between retries, past AckWait would otherwise be redelivered to another
+// member while it is still running. stop returns once no more reports can be
+// sent, so none follows the acknowledgement.
+func keepAlive(d delivery, ackWait time.Duration) (stop func()) {
+	if ackWait <= 0 {
+		ackWait = defaultAckWait
+	}
+	done, finished := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(finished)
+		t := time.NewTicker(ackWait / 2)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				_ = d.inProgress()
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-finished
+	}
+}
+
+// Close drains the NATS connection and waits for the drain to finish, at most
+// the connection's DrainTimeout, after which nats.go closes it regardless.
+// Draining stops the subscriptions taking messages, hands the ones already
+// received to their handlers, and flushes pending acknowledgements and
+// publishes. It used to close the connection straight after starting the drain,
+// which cut it short. A handler still running when the connection closes cannot
+// acknowledge, so its message is redelivered; Cancel the subscription first to
+// wait for it. Durables are left on the server.
 func (b *Bus) Close() error {
-	b.nc.Drain()
-	b.nc.Close()
+	closed := b.nc.StatusChanged(natsclient.CLOSED)
+	defer b.nc.RemoveStatusListener(closed)
+	if err := b.nc.Drain(); err != nil {
+		b.nc.Close()
+		return nil
+	}
+	wait := b.nc.Opts.DrainTimeout
+	if wait <= 0 {
+		wait = natsclient.DefaultDrainTimeout
+	}
+	select {
+	case <-closed:
+	case <-time.After(wait + time.Second):
+		b.nc.Close()
+	}
 	return nil
 }
 

@@ -197,6 +197,7 @@ Subpackages:
 | `ErrBusClosed` | `events/inproc` | `Publish` after `Close` — the event was never accepted |
 | `ErrQueueFull` | `events/inproc` | a matching subscription's queue is full. The bus is behind; the caller still holds the event |
 | `ErrDrainIncomplete` | `events/inproc` | `Close` gave up with deliveries still running |
+| `ErrBusClosed` | `events/rabbitmq` | `Publish` or `Subscribe` after `Close` |
 | `ErrUnauthorized` | `realtime` | an `Authenticator` rejected a connection — a type, carrying `Reason` |
 | `ErrResponseTooLarge` | `pkg/integration` | an upstream response exceeded `MaxResponseBytes` |
 | `ErrCrossOriginRedirect` | `pkg/integration` | the redirect policy refused to forward the request, and its headers, to another origin |

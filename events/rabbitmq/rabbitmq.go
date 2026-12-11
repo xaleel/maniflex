@@ -9,7 +9,9 @@
 // Mapping:
 //   - Publish uses a topic exchange. The routing key is set to event.Type
 //     (e.g. "invoice.created"), matching the pattern directly.
-//   - Subscribe.Group becomes a named durable queue with competing consumers.
+//   - Subscribe.Group becomes a named durable queue, "<Prefix>.<Group>", with
+//     competing consumers. A second subscription in the same Group on one Bus is
+//     refused: the two would share the queue and each receive part of it.
 //   - Pattern matching ("invoice.*") becomes a topic-exchange binding with the
 //     routing key pattern as the binding key.
 //
@@ -34,6 +36,16 @@
 //     loud instead: an ERROR naming the queue, and Options.OnSubscriptionClosed
 //     so you can alert or rebuild the bus yourself.
 //
+// A drop is redialed once, however many subscriptions it ends: the first to
+// notice dials, and the rest rebuild on that connection. A subscription whose
+// channel closed while the connection stayed up (a deleted queue, a channel
+// error) reopens on the same connection rather than redialing it, which would
+// end every other subscription's channel too. A bus that only publishes is
+// redialed in the background when a Publish finds its connection gone.
+//
+// Close stops every subscription quietly: no reconnect, no ERROR, no
+// OnSubscriptionClosed. Publish and Subscribe then return ErrBusClosed.
+//
 // Unacknowledged messages are requeued by the broker when the channel closes,
 // so a rebuild resumes from them rather than losing them.
 package rabbitmq
@@ -41,10 +53,12 @@ package rabbitmq
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"path"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -52,7 +66,12 @@ import (
 	"github.com/xaleel/maniflex/events"
 )
 
-const exchangeName = "maniflex.events"
+// defaultPrefix names the exchange and queues when Options.Prefix is empty:
+// "maniflex.events" and "maniflex.<Group>", the names the bus has always used.
+const defaultPrefix = "maniflex"
+
+// ErrBusClosed is returned by Publish and Subscribe after Close.
+var ErrBusClosed = errors.New("rabbitmq: bus is closed")
 
 // defaultConfirmTimeout bounds the wait for a broker confirm, so a wedged or
 // unreachable broker fails the publish instead of blocking the caller forever.
@@ -60,9 +79,17 @@ const defaultConfirmTimeout = 5 * time.Second
 
 // Options customises the Bus. All fields are optional.
 type Options struct {
+	// Prefix names what the bus declares: the exchange "<Prefix>.events" and a
+	// queue "<Prefix>.<Group>" per subscription group. Default: "maniflex".
+	//
+	// Services that share a vhost but not their events need different
+	// prefixes. With the same one they publish to one exchange and, for the same
+	// Group, consume one queue, each receiving part of the other's events.
+	Prefix string
+
 	// OnSubscriptionClosed is called when a subscription stops for a reason
-	// other than its Cancel being invoked — a connection or channel drop, or
-	// the queue being deleted from under it.
+	// other than its Cancel or the bus's Close — a connection or channel drop,
+	// or the queue being deleted from under it.
 	//
 	// It fires only on a bus built by New, which cannot redial a connection it
 	// does not own: without this callback a drop leaves the subscription dead
@@ -91,8 +118,9 @@ type Options struct {
 	Prefetch int
 
 	// ReconnectBackoff paces the redial attempts after a subscription's channel
-	// drops. Applies only to a bus built by NewWithDialer; the zero value uses
-	// the shared defaults in events.ReadBackoff.
+	// drops, and the background redial a Publish starts when it finds the
+	// connection gone. Applies only to a bus built by NewWithDialer; the zero
+	// value uses the shared defaults in events.ReadBackoff.
 	ReconnectBackoff events.ReadBackoff
 }
 
@@ -102,31 +130,57 @@ type Bus struct {
 	// mu while opening a channel, which has to read conn, so one mutex for both
 	// would deadlock the reconnect path.
 	connMu sync.RWMutex
-	conn   *amqp.Connection
+	conn   connection
+	// redialMu serialises reconnect, so the subscriptions one drop ends dial
+	// once between them.
+	redialMu sync.Mutex
 
 	opts  Options
 	mu    sync.Mutex
 	pubCh *amqp.Channel // shared publish channel (lazy-opened, re-opened on error)
 
+	// closed is set by Close. It is written under runningMu, so a Subscribe
+	// that checked it there cannot register after Close has stopped the rest.
+	closed atomic.Bool
+
+	// runningMu guards running and redialStop.
+	runningMu sync.Mutex
+	// running holds the queue of every live subscription with the cancel that
+	// stops it. Subscribe refuses a queue already here, and Close cancels them
+	// all before closing the connection, so none of them reads that as a drop.
+	running map[string]context.CancelFunc
+	// redialStop ends the background redial a Publish started, while one runs.
+	redialStop context.CancelFunc
+
 	// newConsumer opens the channel a subscription consumes on. Nil means the
 	// real AMQP channel; tests substitute a fake, which is the only way to
 	// reach the delivery, ack, and shutdown paths without a broker.
-	newConsumer func() (consumerChannel, error)
+	newConsumer func(conn connection) (consumerChannel, error)
 
 	// dial redials the broker. Non-nil exactly when this bus owns its
 	// connection, which is what licenses it to rebuild a dropped subscription:
 	// a connection handed to New belongs to the caller and cannot be replaced
 	// from here.
-	dial func() (*amqp.Connection, error)
+	dial func() (connection, error)
+}
+
+// connection is the part of an AMQP connection the bus uses. *amqp.Connection
+// is the production one; tests substitute fakes whose channels close with
+// them, the only way to model a redial ending the channels on the connection
+// it replaced.
+type connection interface {
+	Channel() (*amqp.Channel, error)
+	IsClosed() bool
+	Close() error
 }
 
 // consumerChannel is the set of AMQP operations one subscription performs on
 // its channel. It exists so the delivery loop can be driven by a fake, the way
 // events/redis drives its consumer through streamOps.
 type consumerChannel interface {
-	ExchangeDeclare() error
+	ExchangeDeclare(exchange string) error
 	QueueDeclare(queue string) error
-	QueueBind(queue, bindingKey string) error
+	QueueBind(queue, bindingKey, exchange string) error
 	Qos(prefetch int) error
 	Consume(queue string) (<-chan amqp.Delivery, error)
 	NotifyClose() <-chan *amqp.Error
@@ -136,15 +190,17 @@ type consumerChannel interface {
 // amqpConsumerChannel is the production consumerChannel, over a real channel.
 type amqpConsumerChannel struct{ ch *amqp.Channel }
 
-func (a amqpConsumerChannel) ExchangeDeclare() error { return declareExchange(a.ch) }
+func (a amqpConsumerChannel) ExchangeDeclare(exchange string) error {
+	return declareExchange(a.ch, exchange)
+}
 
 func (a amqpConsumerChannel) QueueDeclare(queue string) error {
 	_, err := a.ch.QueueDeclare(queue, true, false, false, false, nil)
 	return err
 }
 
-func (a amqpConsumerChannel) QueueBind(queue, bindingKey string) error {
-	return a.ch.QueueBind(queue, bindingKey, exchangeName, false, nil)
+func (a amqpConsumerChannel) QueueBind(queue, bindingKey, exchange string) error {
+	return a.ch.QueueBind(queue, bindingKey, exchange, false, nil)
 }
 
 // Qos applies per consumer rather than per channel (global=false): the bound
@@ -163,12 +219,13 @@ func (a amqpConsumerChannel) NotifyClose() <-chan *amqp.Error {
 
 func (a amqpConsumerChannel) Close() error { return a.ch.Close() }
 
-// openConsumer returns the channel a subscription will consume on.
-func (b *Bus) openConsumer() (consumerChannel, error) {
+// openConsumer returns the channel a subscription will consume on, opened on
+// conn.
+func (b *Bus) openConsumer(conn connection) (consumerChannel, error) {
 	if b.newConsumer != nil {
-		return b.newConsumer()
+		return b.newConsumer(conn)
 	}
-	ch, err := b.openChannel()
+	ch, err := channelOn(conn)
 	if err != nil {
 		return nil, err
 	}
@@ -176,13 +233,19 @@ func (b *Bus) openConsumer() (consumerChannel, error) {
 }
 
 // New creates a RabbitMQ Bus from an existing AMQP connection.
-// The topic exchange "maniflex.events" is declared as durable on first use.
+// The topic exchange "<Prefix>.events" ("maniflex.events" unless
+// Options.Prefix says otherwise) is declared as durable on first use.
 //
 // The publish channel runs in confirm mode, so Publish reports whether the
 // broker actually took responsibility for the message rather than only whether
 // it was written to a socket.
 func New(conn *amqp.Connection, opts ...Options) (*Bus, error) {
-	b := &Bus{conn: conn}
+	b := &Bus{}
+	if conn != nil {
+		// Not assigned when nil: a nil *amqp.Connection in the interface would
+		// read as a connection and be dereferenced, instead of reported missing.
+		b.conn = conn
+	}
 	if len(opts) > 0 {
 		b.opts = opts[0]
 	}
@@ -193,7 +256,7 @@ func New(conn *amqp.Connection, opts ...Options) (*Bus, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := declareExchange(ch); err != nil {
+	if err := declareExchange(ch, b.exchange()); err != nil {
 		ch.Close()
 		return nil, err
 	}
@@ -225,48 +288,102 @@ func NewWithDialer(dial func() (*amqp.Connection, error), opts ...Options) (*Bus
 	}
 	b, err := New(conn, opts...)
 	if err != nil {
-		conn.Close()
+		if conn != nil {
+			conn.Close()
+		}
 		return nil, err
 	}
-	b.dial = dial
+	b.dial = ownDialer(dial)
 	return b, nil
 }
 
-// redial replaces the connection this bus holds. Only a bus built by
-// NewWithDialer has one to replace.
-func (b *Bus) redial() error {
-	if b.dial == nil {
-		return fmt.Errorf("rabbitmq: this bus does not own its connection")
+// ownDialer adapts the caller's dialer to the bus's connection type. A nil
+// connection is turned into an error: stored in the interface it would read as
+// a connection and be dereferenced.
+func ownDialer(dial func() (*amqp.Connection, error)) func() (connection, error) {
+	return func() (connection, error) {
+		conn, err := dial()
+		if err != nil {
+			return nil, err
+		}
+		if conn == nil {
+			return nil, errors.New("the dialer returned no connection")
+		}
+		return conn, nil
 	}
-	conn, err := b.dial()
+}
+
+// reconnect returns a connection to rebuild on: the bus's current one while it
+// is open, otherwise a new one it dials and installs.
+//
+// Every subscription a drop ends calls this, one at a time, so the first
+// dials and the rest find its connection open. Each used to dial its own and
+// close the one before, ending the channels the others had just opened there,
+// so they redialed each other for as long as the process ran.
+//
+// amqp091-go marks a connection closed before it closes its channels, so one
+// that is still open means the drop was the channel's alone (a deleted queue,
+// a channel error). It is reused: replacing it would end every other
+// subscription's channel and the publish channel for nothing.
+func (b *Bus) reconnect() (connection, error) {
+	b.redialMu.Lock()
+	defer b.redialMu.Unlock()
+
+	if b.closed.Load() {
+		return nil, ErrBusClosed
+	}
+	if conn := b.currentConn(); conn != nil && !conn.IsClosed() {
+		return conn, nil
+	}
+	if b.dial == nil {
+		return nil, fmt.Errorf("rabbitmq: this bus does not own its connection")
+	}
+	next, err := b.dial()
 	if err != nil {
-		return fmt.Errorf("rabbitmq: dial: %w", err)
+		return nil, fmt.Errorf("rabbitmq: dial: %w", err)
 	}
 
 	b.connMu.Lock()
-	old := b.conn
-	b.conn = conn
+	if b.closed.Load() {
+		// Close ran while dialing and closed the connection it found, which
+		// was not this one. Installing it would reconnect a closed bus.
+		b.connMu.Unlock()
+		next.Close()
+		return nil, ErrBusClosed
+	}
+	b.conn = next
 	b.connMu.Unlock()
 
 	// The publish channel belonged to the old connection and died with it, so
 	// a reconnect that only restored consumers would leave Publish failing for
 	// ever against a channel that can never recover.
 	b.reopenPublishChannel()
-
-	if old != nil {
-		old.Close()
-	}
-	return nil
+	return next, nil
 }
 
-// currentConn returns the connection the bus is holding, which redial replaces.
-func (b *Bus) currentConn() *amqp.Connection {
+// currentConn returns the connection the bus is holding, which reconnect
+// replaces.
+func (b *Bus) currentConn() connection {
 	b.connMu.RLock()
 	defer b.connMu.RUnlock()
 	return b.conn
 }
 
-// Publish routes e to the topic exchange with routing key = e.Type.
+// exchange is the topic exchange this bus publishes to and binds queues on.
+func (b *Bus) exchange() string { return b.prefix() + ".events" }
+
+// queueName is the durable queue a subscription group consumes.
+func (b *Bus) queueName(group string) string { return b.prefix() + "." + group }
+
+func (b *Bus) prefix() string {
+	if b.opts.Prefix != "" {
+		return b.opts.Prefix
+	}
+	return defaultPrefix
+}
+
+// Publish routes e to the topic exchange with routing key = e.Type. After
+// Close it returns ErrBusClosed.
 func (b *Bus) Publish(ctx context.Context, e events.Event) error {
 	payload, err := json.Marshal(e)
 	if err != nil {
@@ -276,8 +393,14 @@ func (b *Bus) Publish(ctx context.Context, e events.Event) error {
 	b.mu.Lock()
 	ch := b.pubCh
 	b.mu.Unlock()
+	if ch == nil {
+		// Only Close leaves it nil. Publishing on it panicked, which mattered
+		// because events.Emit publishes from background goroutines that a
+		// shutdown may still be draining.
+		return ErrBusClosed
+	}
 
-	conf, err := ch.PublishWithDeferredConfirmWithContext(ctx, exchangeName, e.Type, false, false,
+	conf, err := ch.PublishWithDeferredConfirmWithContext(ctx, b.exchange(), e.Type, false, false,
 		amqp.Publishing{
 			ContentType:  "application/json",
 			DeliveryMode: amqp.Persistent,
@@ -286,7 +409,10 @@ func (b *Bus) Publish(ctx context.Context, e events.Event) error {
 			Body:         payload,
 		})
 	if err != nil {
-		b.reopenPublishChannel()
+		if b.closed.Load() {
+			return fmt.Errorf("rabbitmq: publish: %w", ErrBusClosed)
+		}
+		b.recoverPublishing()
 		return fmt.Errorf("rabbitmq: publish: %w", err)
 	}
 
@@ -304,7 +430,10 @@ func (b *Bus) Publish(ctx context.Context, e events.Event) error {
 		// failure because the safe reading of "unknown" is "not delivered" —
 		// a redelivery is a duplicate, which dedupe handles, while assuming
 		// success loses the event outright.
-		b.reopenPublishChannel()
+		if b.closed.Load() {
+			return fmt.Errorf("rabbitmq: publish confirm for %s: %w", e.ID, ErrBusClosed)
+		}
+		b.recoverPublishing()
 		return fmt.Errorf("rabbitmq: publish confirm for %s: %w", e.ID, err)
 	case !acked:
 		// The broker explicitly refused responsibility for the message.
@@ -319,6 +448,11 @@ func (b *Bus) Publish(ctx context.Context, e events.Event) error {
 func (b *Bus) reopenPublishChannel() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.closed.Load() {
+		// Close sets the flag before taking mu, so a reopen that gets here
+		// first is closed with the rest, and one that gets here after stops.
+		return
+	}
 	newCh, err := b.openPublishChannel()
 	if err != nil {
 		// Leave the old channel in place: the next publish fails against it and
@@ -331,6 +465,57 @@ func (b *Bus) reopenPublishChannel() {
 		b.pubCh.Close()
 	}
 	b.pubCh = newCh
+}
+
+// recoverPublishing restores publishing after a failed publish. A channel on a
+// live connection is reopened at once, as before. If the connection itself is
+// gone and this bus owns it, a background redial starts instead: a bus that
+// only publishes has no subscription to redial for it, and every Publish used
+// to fail against the dead connection until the process restarted.
+//
+// The failed Publish does not wait for it. One runs at a time, paced by
+// Options.ReconnectBackoff, until it succeeds, a subscription redials first,
+// or Close.
+func (b *Bus) recoverPublishing() {
+	conn := b.currentConn()
+	if b.dial == nil || (conn != nil && !conn.IsClosed()) {
+		b.reopenPublishChannel()
+		return
+	}
+
+	b.runningMu.Lock()
+	if b.closed.Load() || b.redialStop != nil {
+		b.runningMu.Unlock()
+		return
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	b.redialStop = stop
+	b.runningMu.Unlock()
+
+	go func() {
+		defer func() {
+			b.runningMu.Lock()
+			b.redialStop = nil
+			b.runningMu.Unlock()
+			stop()
+		}()
+		backoff := b.opts.ReconnectBackoff
+		for {
+			// reconnect reopens the publish channel when it dials, and returns
+			// without dialing when a subscription already has.
+			_, err := b.reconnect()
+			if err == nil || errors.Is(err, ErrBusClosed) {
+				return
+			}
+			attempt, delay, escalate := backoff.Next()
+			logReconnectFailure("rabbitmq: publishing still down after repeated reconnects",
+				slog.String("channel", "publish"),
+				"Publish fails until the broker is reachable again", attempt, escalate, err)
+			if !backoff.Wait(ctx, delay) {
+				return
+			}
+		}
+	}()
 }
 
 // PublishBatch publishes all events in es sequentially on the shared channel.
@@ -348,6 +533,11 @@ func (b *Bus) PublishBatch(ctx context.Context, es []events.Event) error {
 //
 // Pattern "invoice.*" binds to routing keys matching that AMQP topic pattern.
 // Pattern "*" binds to "#" (all routing keys).
+//
+// It returns an error if another subscription on this Bus is running in the
+// same Group, which would consume the same queue, and ErrBusClosed after
+// Close. The subscription stops when Cancel is called, when ctx ends, or at
+// Close.
 func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Cancel, error) {
 	if sub.Concurrency <= 0 {
 		sub.Concurrency = 1
@@ -366,21 +556,30 @@ func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Ca
 	}
 
 	// A durable queue per consumer group.
-	queue := fmt.Sprintf("maniflex.%s", sub.Group)
+	s := &subscription{Subscription: sub, queue: b.queueName(sub.Group), drops: newDiscards()}
+
+	cctx, cancel := context.WithCancel(ctx)
+	if err := b.hold(s, cancel); err != nil {
+		cancel()
+		return nil, err
+	}
 
 	// The first attempt is the caller's to see: a queue that cannot be declared
 	// or bound is a configuration error, and reporting it as a failed Subscribe
 	// is more useful than retrying it forever in the background.
-	ch, deliveries, err := b.openSubscription(sub, queue)
+	ch, deliveries, err := b.openSubscription(b.currentConn(), s)
 	if err != nil {
+		b.release(s.queue)
+		cancel()
 		return nil, err
 	}
 
-	cctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		b.consume(cctx, sub, queue, ch, deliveries)
+		defer b.release(s.queue)
+		defer cancel()
+		b.consume(cctx, s, ch, deliveries)
 	}()
 
 	// Cancel waits for the loop, not merely for the handlers: with reconnection
@@ -392,25 +591,61 @@ func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Ca
 	}, nil
 }
 
-// openSubscription opens a channel and gets it consuming: exchange, queue,
-// bindings, prefetch bound, Consume. Every reconnect repeats the whole
+// subscription is what one Subscribe call fixes for every session its loop
+// runs.
+type subscription struct {
+	events.Subscription
+	queue string
+	drops *discards
+}
+
+// hold reserves s's queue for this subscription, or refuses it. Two consumers
+// on one queue take turns at its messages, so each would see part of the
+// events and acknowledge the rest away as not its own. stop is what Close
+// cancels.
+func (b *Bus) hold(s *subscription, stop context.CancelFunc) error {
+	b.runningMu.Lock()
+	defer b.runningMu.Unlock()
+	if b.closed.Load() {
+		return ErrBusClosed
+	}
+	if _, taken := b.running[s.queue]; taken {
+		return fmt.Errorf("rabbitmq: a subscription on this Bus already consumes queue %q (group %q); "+
+			"a second one would receive only part of its events, so give it its own Group", s.queue, s.Group)
+	}
+	if b.running == nil {
+		b.running = make(map[string]context.CancelFunc)
+	}
+	b.running[s.queue] = stop
+	return nil
+}
+
+// release frees a queue hold taken by hold.
+func (b *Bus) release(queue string) {
+	b.runningMu.Lock()
+	defer b.runningMu.Unlock()
+	delete(b.running, queue)
+}
+
+// openSubscription opens a channel on conn and gets it consuming: exchange,
+// queue, bindings, prefetch bound, Consume. Every reconnect repeats the whole
 // sequence, because a fresh channel knows none of it.
-func (b *Bus) openSubscription(sub events.Subscription, queue string) (consumerChannel, <-chan amqp.Delivery, error) {
-	ch, err := b.openConsumer()
+func (b *Bus) openSubscription(conn connection, s *subscription) (consumerChannel, <-chan amqp.Delivery, error) {
+	ch, err := b.openConsumer(conn)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := ch.ExchangeDeclare(); err != nil {
+	if err := ch.ExchangeDeclare(b.exchange()); err != nil {
 		ch.Close()
 		return nil, nil, err
 	}
-	if err := ch.QueueDeclare(queue); err != nil {
+	if err := ch.QueueDeclare(s.queue); err != nil {
 		ch.Close()
 		return nil, nil, fmt.Errorf("rabbitmq: declare queue: %w", err)
 	}
-	for _, pattern := range sub.Patterns {
+	for _, pattern := range s.Patterns {
 		bindKey := patternToBindingKey(pattern)
-		if err := ch.QueueBind(queue, bindKey); err != nil {
+		if err := ch.QueueBind(s.queue, bindKey, b.exchange()); err != nil {
 			ch.Close()
 			return nil, nil, fmt.Errorf("rabbitmq: bind %q: %w", bindKey, err)
 		}
@@ -419,11 +654,11 @@ func (b *Bus) openSubscription(sub events.Subscription, queue string) (consumerC
 	// unlimited: the broker sends the whole queue, the process holds every
 	// message it has not yet acked, and a backlog it never asked for becomes
 	// its memory problem (blocker B2).
-	if err := ch.Qos(b.prefetchFor(sub)); err != nil {
+	if err := ch.Qos(b.prefetchFor(s.Subscription)); err != nil {
 		ch.Close()
 		return nil, nil, fmt.Errorf("rabbitmq: set prefetch: %w", err)
 	}
-	deliveries, err := ch.Consume(queue)
+	deliveries, err := ch.Consume(s.queue)
 	if err != nil {
 		ch.Close()
 		return nil, nil, fmt.Errorf("rabbitmq: consume: %w", err)
@@ -435,25 +670,25 @@ func (b *Bus) openSubscription(sub events.Subscription, queue string) (consumerC
 // drops it and this bus owns its connection. A bus built by New does not, so
 // there it reports the death and stops — the old behaviour, kept because a
 // connection the caller owns cannot be replaced from here.
-func (b *Bus) consume(cctx context.Context, sub events.Subscription, queue string, ch consumerChannel, deliveries <-chan amqp.Delivery) {
+func (b *Bus) consume(cctx context.Context, s *subscription, ch consumerChannel, deliveries <-chan amqp.Delivery) {
 	backoff := b.opts.ReconnectBackoff
 	for {
 		// The broker's reason for closing this channel. Read only after
 		// deliveries closes, by which point amqp091-go has already delivered
 		// the error (or closed the channel, giving nil for a clean shutdown).
 		closeErr := ch.NotifyClose()
-		dropped := b.session(cctx, sub, ch, deliveries)
+		dropped := b.session(cctx, s, ch, deliveries)
 		ch.Close()
 
 		switch afterSession(dropped, cctx.Err(), b.dial != nil) {
 		case stopQuietly:
 			return
 		case reportAndStop:
-			b.reportSubscriptionClosed(cctx, queue, closeErr)
+			b.reportSubscriptionClosed(cctx, s.queue, closeErr)
 			return
 		}
 
-		next, nextDeliveries, ok := b.reopenSubscription(cctx, sub, queue, &backoff)
+		next, nextDeliveries, ok := b.reopenSubscription(cctx, s, &backoff)
 		if !ok {
 			return
 		}
@@ -491,45 +726,56 @@ func afterSession(dropped bool, ctxErr error, canRedial bool) sessionOutcome {
 	return rebuild
 }
 
-// reopenSubscription redials and rebuilds until it succeeds or the context
-// ends. It never gives up on its own: a broker that is down is expected back,
-// and a consumer that stopped trying is the outage this blocker was about.
-func (b *Bus) reopenSubscription(cctx context.Context, sub events.Subscription, queue string, backoff *events.ReadBackoff) (consumerChannel, <-chan amqp.Delivery, bool) {
+// reopenSubscription rebuilds until it succeeds or the context ends, on the
+// bus's connection, redialed if it is gone. It never gives up on its own: a
+// broker that is down is expected back, and a consumer that stopped trying is
+// the outage this blocker was about.
+func (b *Bus) reopenSubscription(cctx context.Context, s *subscription, backoff *events.ReadBackoff) (consumerChannel, <-chan amqp.Delivery, bool) {
 	for {
 		attempt, delay, escalate := backoff.Next()
 		if !backoff.Wait(cctx, delay) {
 			return nil, nil, false
 		}
-		if err := b.redial(); err != nil {
-			logReconnectFailure(queue, attempt, escalate, err)
+		conn, err := b.reconnect()
+		if errors.Is(err, ErrBusClosed) {
+			return nil, nil, false
+		}
+		if err != nil {
+			s.logReconnectFailure(attempt, escalate, err)
 			continue
 		}
-		ch, deliveries, err := b.openSubscription(sub, queue)
+		ch, deliveries, err := b.openSubscription(conn, s)
 		if err != nil {
-			logReconnectFailure(queue, attempt, escalate, err)
+			s.logReconnectFailure(attempt, escalate, err)
 			continue
 		}
 		slog.Default().Info("rabbitmq: subscription resumed",
-			slog.String("queue", queue),
+			slog.String("queue", s.queue),
 			slog.Int("attempt", attempt))
 		backoff.Reset()
 		return ch, deliveries, true
 	}
 }
 
-// logReconnectFailure reports a failed rebuild. It escalates once, when the
-// backoff first reaches its ceiling — the point at which a run of failures
-// stopped looking like a blip — and stays at WARN after, so a long outage does
-// not bury the logs in ERRORs. Same shape as the kafka and redis read loops.
-func logReconnectFailure(queue string, attempt int, escalate bool, err error) {
+func (s *subscription) logReconnectFailure(attempt int, escalate bool, err error) {
+	logReconnectFailure("rabbitmq: subscription still down after repeated reconnects",
+		slog.String("queue", s.queue),
+		"events routed to this queue are not being consumed", attempt, escalate, err)
+}
+
+// logReconnectFailure reports a failed rebuild of what subject names. It
+// escalates once, when the backoff first reaches its ceiling — the point at
+// which a run of failures stopped looking like a blip — and stays at WARN
+// after, so a long outage does not bury the logs in ERRORs. Same shape as the
+// kafka and redis read loops.
+func logReconnectFailure(stillDown string, subject slog.Attr, impact string, attempt int, escalate bool, err error) {
 	attrs := []any{
-		slog.String("queue", queue),
+		subject,
 		slog.Int("attempt", attempt),
 		slog.String("error", err.Error()),
 	}
 	if escalate {
-		slog.Default().Error("rabbitmq: subscription still down after repeated reconnects",
-			append(attrs, slog.String("impact", "events routed to this queue are not being consumed"))...)
+		slog.Default().Error(stillDown, append(attrs, slog.String("impact", impact))...)
 		return
 	}
 	slog.Default().Warn("rabbitmq: reconnect failed, retrying", attrs...)
@@ -537,8 +783,8 @@ func logReconnectFailure(queue string, attempt int, escalate bool, err error) {
 
 // session consumes until the delivery channel closes or the context ends. It
 // reports true when the channel closed under it — the drop a reconnect answers.
-func (b *Bus) session(cctx context.Context, sub events.Subscription, ch consumerChannel, deliveries <-chan amqp.Delivery) (dropped bool) {
-	sem := make(chan struct{}, sub.Concurrency)
+func (b *Bus) session(cctx context.Context, s *subscription, ch consumerChannel, deliveries <-chan amqp.Delivery) (dropped bool) {
+	sem := make(chan struct{}, s.Concurrency)
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
@@ -555,10 +801,24 @@ func (b *Bus) session(cctx context.Context, sub events.Subscription, ch consumer
 			}
 			var e events.Event
 			if err := json.Unmarshal(msg.Body, &e); err != nil {
+				s.drops.undecodable.report("events: rabbitmq message could not be decoded, discarding it",
+					slog.String("queue", s.queue),
+					slog.String("group", s.Group),
+					slog.String("routing_key", msg.RoutingKey),
+					slog.String("message_id", msg.MessageId),
+					slog.String("error", err.Error()))
 				msg.Nack(false, false)
 				continue
 			}
-			if !matchesAny(sub.Patterns, e.Type) {
+			if !matchesAny(s.Patterns, e.Type) {
+				// A binding left by an earlier deploy's patterns, or another
+				// service consuming this queue: either way not this handler's.
+				s.drops.foreign.report("events: rabbitmq message does not match the subscription's patterns, discarding it",
+					slog.String("queue", s.queue),
+					slog.String("group", s.Group),
+					slog.String("routing_key", msg.RoutingKey),
+					slog.String("message_id", msg.MessageId),
+					slog.String("type", e.Type))
 				msg.Ack(false)
 				continue
 			}
@@ -569,7 +829,7 @@ func (b *Bus) session(cctx context.Context, sub events.Subscription, ch consumer
 					<-sem
 					wg.Done()
 				}()
-				if shouldAck(events.DeliverWithRetry(cctx, b, sub, e), cctx.Err()) {
+				if shouldAck(events.DeliverWithRetry(cctx, b, s.Subscription, e), cctx.Err()) {
 					msg.Ack(false)
 				}
 			}()
@@ -613,7 +873,30 @@ func (b *Bus) reportSubscriptionClosed(ctx context.Context, queue string, closeE
 
 // Close closes the underlying AMQP connection — the one the bus is currently
 // holding, which for a NewWithDialer bus may not be the one it started with.
+//
+// Every subscription is stopped first, so none reads the closing connection as
+// a drop: there is no reconnect, no ERROR and no OnSubscriptionClosed. It does
+// not wait for their handlers, whose acknowledgements are then lost and their
+// messages requeued by the broker. Publish and Subscribe return ErrBusClosed
+// after it, and a second Close returns nil.
 func (b *Bus) Close() error {
+	b.runningMu.Lock()
+	if b.closed.Swap(true) {
+		b.runningMu.Unlock()
+		return nil
+	}
+	stops := make([]context.CancelFunc, 0, len(b.running)+1)
+	for _, stop := range b.running {
+		stops = append(stops, stop)
+	}
+	if b.redialStop != nil {
+		stops = append(stops, b.redialStop)
+	}
+	b.runningMu.Unlock()
+	for _, stop := range stops {
+		stop()
+	}
+
 	b.mu.Lock()
 	if b.pubCh != nil {
 		b.pubCh.Close()
@@ -629,7 +912,11 @@ func (b *Bus) Close() error {
 }
 
 func (b *Bus) openChannel() (*amqp.Channel, error) {
-	conn := b.currentConn()
+	return channelOn(b.currentConn())
+}
+
+// channelOn opens a channel on conn.
+func channelOn(conn connection) (*amqp.Channel, error) {
 	if conn == nil {
 		return nil, fmt.Errorf("rabbitmq: no connection")
 	}
@@ -656,12 +943,10 @@ func (b *Bus) openPublishChannel() (*amqp.Channel, error) {
 	return ch, nil
 }
 
-func declareExchange(ch *amqp.Channel) error {
-	return ch.ExchangeDeclare(exchangeName, "topic", true, false, false, false, nil)
+func declareExchange(ch *amqp.Channel, name string) error {
+	return ch.ExchangeDeclare(name, "topic", true, false, false, false, nil)
 }
 
-// patternToBindingKey converts a glob pattern to an AMQP topic binding key.
-// "*" → "#" (all), "invoice.*" → "invoice.*", "invoice.created" → "invoice.created".
 // prefetchFor returns the unacknowledged-message bound for one subscription:
 // Options.Prefetch when set, otherwise the subscription's Concurrency, so a
 // worker holds at most one message and the bound rises with the workers that
@@ -696,6 +981,8 @@ func shouldAck(settled bool, ctxErr error) bool {
 	return settled || ctxErr == nil
 }
 
+// patternToBindingKey converts a glob pattern to an AMQP topic binding key.
+// "*" → "#" (all), "invoice.*" → "invoice.*", "invoice.created" → "invoice.created".
 func patternToBindingKey(pattern string) string {
 	if pattern == "*" {
 		return "#"

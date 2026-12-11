@@ -70,8 +70,11 @@ type fakeChannel struct {
 	deliveries chan amqp.Delivery
 	closes     chan *amqp.Error
 	prefetch   int
+	exchanges  []string
 	queues     []string
 	binds      []string
+	bindsOn    []string // the exchange each bind named
+	dropOnce   sync.Once
 }
 
 func newFakeChannel() *fakeChannel {
@@ -82,7 +85,12 @@ func newFakeChannel() *fakeChannel {
 	}
 }
 
-func (f *fakeChannel) ExchangeDeclare() error { return nil }
+func (f *fakeChannel) ExchangeDeclare(exchange string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.exchanges = append(f.exchanges, exchange)
+	return nil
+}
 
 func (f *fakeChannel) QueueDeclare(queue string) error {
 	f.mu.Lock()
@@ -91,10 +99,11 @@ func (f *fakeChannel) QueueDeclare(queue string) error {
 	return nil
 }
 
-func (f *fakeChannel) QueueBind(_, bindingKey string) error {
+func (f *fakeChannel) QueueBind(_, bindingKey, exchange string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.binds = append(f.binds, bindingKey)
+	f.bindsOn = append(f.bindsOn, exchange)
 	return nil
 }
 
@@ -108,6 +117,10 @@ func (f *fakeChannel) Qos(prefetch int) error {
 func (f *fakeChannel) Consume(string) (<-chan amqp.Delivery, error) { return f.deliveries, nil }
 func (f *fakeChannel) NotifyClose() <-chan *amqp.Error              { return f.closes }
 func (f *fakeChannel) Close() error                                 { return nil }
+
+// drop closes the delivery channel, as the broker or a closing connection
+// does. Safe to call more than once.
+func (f *fakeChannel) drop() { f.dropOnce.Do(func() { close(f.deliveries) }) }
 
 func (f *fakeChannel) qosPrefetch() int {
 	f.mu.Lock()
@@ -131,7 +144,7 @@ func (f *fakeChannel) deliverRaw(ack amqp.Acknowledger, tag uint64, body []byte)
 
 // busOn returns a Bus whose subscriptions consume from ch.
 func busOn(ch *fakeChannel, opts ...Options) *Bus {
-	b := &Bus{newConsumer: func() (consumerChannel, error) { return ch, nil }}
+	b := &Bus{newConsumer: func(connection) (consumerChannel, error) { return ch, nil }}
 	if len(opts) > 0 {
 		b.opts = opts[0]
 	}

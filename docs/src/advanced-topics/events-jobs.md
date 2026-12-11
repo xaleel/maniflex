@@ -101,9 +101,11 @@ bus.Subscribe(ctx, events.Subscription{Group: "billing", Patterns: []string{"inv
 bus.Subscribe(ctx, events.Subscription{Group: "audit", Patterns: []string{"*"}, Handler: audit})
 ```
 
-`events/redis`, `events/kafka` and `events/nats` return an error from
-`Subscribe` when a subscription already running on the same bus reads one of
-the same streams, topics or subjects in the same `Group`. They cannot see other processes, so two services
+`events/redis`, `events/kafka`, `events/nats` and `events/rabbitmq` return an
+error from `Subscribe` when a subscription already running on the same bus
+reads one of the same streams, topics or subjects in the same `Group`. On
+RabbitMQ a `Group` is one queue, so that is any second subscription in it. They
+cannot see other processes, so two services
 sharing a prefix and a `Group` still split each other's events. For more parallelism in one process, raise
 `Concurrency` rather than subscribing twice.
 
@@ -462,13 +464,31 @@ prefetch window does not.
 > prefetch on a fresh channel and resumes, paced by `Options.ReconnectBackoff`.
 > Unacked messages were requeued when the channel closed, so it resumes from
 > them. Attempts are logged, escalating once to ERROR when the backoff reaches
-> its ceiling.
+> its ceiling. A drop is redialed once, however many subscriptions it ends, and
+> a channel that closes while its connection stays up (a deleted queue, a
+> channel error) reopens on that connection. A bus that only publishes is
+> redialed in the background when a `Publish` finds the connection gone; that
+> `Publish` still fails, and later ones succeed once it is back.
 >
 > `New` takes an `*amqp.Connection` you own and cannot replace it: a drop ends
 > every subscription on it for the life of the process while the app keeps
 > serving. That death is made loud — an ERROR naming the queue and
 > `Options.OnSubscriptionClosed` — but nothing below it brings the subscription
 > back. Prefer `NewWithDialer` for anything long-running.
+>
+> `Close` stops every subscription quietly, on either constructor: no
+> reconnect, no ERROR, no `OnSubscriptionClosed`. It does not wait for running
+> handlers, whose messages the broker requeues. `Publish` and `Subscribe` then
+> return `rabbitmq.ErrBusClosed`.
+>
+> `Options.Prefix` (default `maniflex`) names the exchange `<prefix>.events`
+> and each queue `<prefix>.<Group>`. Services that share a vhost but not their
+> events need different prefixes; with the same one they consume each other's
+> queues. A message that will not decode is rejected, and one whose type the
+> subscription does not match is acked, both logged at WARN: the first at once,
+> then at most one line a minute with a count. A binding left by an earlier
+> deploy's patterns shows up this way; AMQP gives no way to list and remove it
+> from here, so unbind it on the broker.
 >
 > `Options.Prefetch` bounds what the broker may push at one consumer, defaulting
 > to the subscription's `Concurrency`. Its `Publish` waits for a broker confirm,

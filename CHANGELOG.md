@@ -8,6 +8,10 @@
 - **Bugfix:** `events.Emit` logs and skips an event whose record cannot be JSON-encoded, instead of publishing it with no data; a failed in-process publish no longer logs "event dropped" when other subscribers received it.
 - **Bugfix:** the outbox relayer no longer discards database errors. A failed poll logs WARN and backs off up to 30s, with one ERROR at the ceiling; a failed row update logs ERROR with its `row_id`. A relayer that could not reach its table used to look idle.
 - **Bugfix:** the outbox relayer renews each row's lease before publishing it and skips rows another relayer has taken, so a batch outlasting the 30s lease is no longer sent twice by two replicas. Batches now ship in `created_at` order on Postgres, and `MaxAttempts` ≥ 35 no longer overflows the retry delay into a retry on every poll.
+- **Bugfix (behaviour change):** `events/redis` `Subscribe` returns an error when a subscription already running on the bus reads the same stream in the same `Group`. Two wildcard subscriptions with the default `Group` shared the hub's consumer group, and each acked away the other's events. **Migrate:** give each handler its own `Group`.
+- **Bugfix:** `events/redis`: a subscription mixing exact and wildcard patterns no longer handles its exact types twice, and `?`/`[…]` patterns read the hub instead of a stream nothing writes to.
+- **Bugfix:** `events/redis` recreates its consumer group when a read fails with `NOGROUP` (Redis unreachable at start, the stream deleted or lost in a failover) instead of failing until restart, and logs a failed creation.
+- **Bugfix:** `events/redis` logs entries it acknowledges without delivering (undecodable, or the wrong type on a typed stream) at WARN, at most once a minute with a suppressed count.
 
 ## v0.17.0 (2026-10-25)
 

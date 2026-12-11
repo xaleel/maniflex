@@ -70,3 +70,9 @@ func (r redisStreamOps) AutoClaim(ctx context.Context, stream, group, consumer s
 func (r redisStreamOps) Ack(ctx context.Context, stream, group, id string) error {
 	return r.client.XAck(ctx, stream, group, id).Err()
 }
+
+// isNoGroup reports whether err is Redis saying the consumer group, or the
+// stream it belongs to, does not exist.
+func isNoGroup(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "NOGROUP")
+}

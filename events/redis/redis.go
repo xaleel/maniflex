@@ -6,10 +6,12 @@
 //
 // Events are published to individual streams keyed by event Type
 // (e.g. "myapp:invoice.created"). A hub stream ("myapp:*") receives every event
-// for subscriptions that use wildcard or multi-type patterns, enabling client-side
-// pattern filtering without requiring SCAN on publish.
+// for subscriptions with a wildcard pattern, enabling client-side pattern
+// filtering without requiring SCAN on publish.
 //
-// Consumer groups (XREADGROUP) provide at-least-once delivery.
+// Consumer groups (XREADGROUP) provide at-least-once delivery. A group shares
+// its stream's entries among its readers, so two subscriptions in one group
+// would each see only part of the events; see Bus.Subscribe.
 //
 // # Recovery
 //
@@ -51,7 +53,9 @@ import (
 	"log/slog"
 	"os"
 	"path"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -126,6 +130,11 @@ type Bus struct {
 	ops    streamOps
 	prefix string
 	opts   Options
+
+	// held records the stream and consumer group of every running
+	// subscription, so Subscribe can refuse a second one in the same group.
+	mu   sync.Mutex
+	held map[string]bool
 }
 
 // New creates a Redis Streams Bus. prefix is prepended to all stream keys,
@@ -247,9 +256,19 @@ func (b *Bus) PublishBatch(ctx context.Context, es []events.Event) error {
 	return err
 }
 
-// Subscribe starts a consumer group reader for each pattern and delivers
-// matching events to sub.Handler. Exact patterns read from the typed stream;
-// wildcard patterns read from the hub stream.
+// Subscribe starts a consumer group reader and delivers matching events to
+// sub.Handler. A subscription with any wildcard pattern ("*", "?" or "[") reads
+// the hub stream and filters it against all its patterns; one with only exact
+// patterns reads each pattern's own stream.
+//
+// sub.Group names the consumer group, which Redis uses to share a stream's
+// entries among its readers: replicas of one service that subscribe with the
+// same Group split the events between them, each handled once. It defaults to
+// "default". Subscribe returns an error if a subscription already running on
+// this Bus reads one of the same streams in the same group: the two would
+// split the events, and on the hub each would acknowledge and discard the
+// entries meant for the other. Give each subscription its own Group, and use
+// Concurrency rather than a second subscription for parallelism.
 //
 // Returns a Cancel function that stops all goroutines for this subscription.
 func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Cancel, error) {
@@ -269,17 +288,27 @@ func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Ca
 		sub.Patterns = []string{"*"}
 	}
 
+	streams := b.consumerStreams(sub.Patterns)
+	release, err := b.hold(streams, sub.Group)
+	if err != nil {
+		return nil, err
+	}
+
 	cctx, cancel := context.WithCancel(ctx)
 
+	// The last consumer to stop releases the group, whether it stopped for
+	// Cancel or because ctx ended. It does so before wg.Done, so by the time
+	// Cancel returns the same Group can be subscribed again.
 	var wg sync.WaitGroup
-	for _, pattern := range sub.Patterns {
-		var stream string
-		if isWildcard(pattern) {
-			stream = b.hubKey()
-		} else {
-			stream = b.key(pattern)
-		}
+	var running atomic.Int32
+	running.Store(int32(len(streams)))
+	for _, stream := range streams {
 		wg.Go(func() {
+			defer func() {
+				if running.Add(-1) == 0 {
+					release()
+				}
+			}()
 			_ = b.runConsumer(cctx, stream, sub)
 		})
 	}
@@ -290,13 +319,76 @@ func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Ca
 	}, nil
 }
 
+// consumerStreams returns the streams a subscription reads. Any wildcard
+// sends the whole subscription to the hub: the hub carries every event and
+// dispatch filters it against all the patterns, so also reading the typed
+// streams of its exact patterns delivered those events twice.
+func (b *Bus) consumerStreams(patterns []string) []string {
+	for _, p := range patterns {
+		if isWildcard(p) {
+			return []string{b.hubKey()}
+		}
+	}
+	var out []string
+	seen := make(map[string]bool, len(patterns))
+	for _, p := range patterns {
+		if k := b.key(p); !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// hold reserves each stream's consumer group for one subscription, or reports
+// which is already taken on this Bus (audit EVT-5, EVT-12). Two subscriptions
+// in one group share the group's entries: on a typed stream each sees part of
+// the events, and on the hub each acknowledges and discards the entries that
+// match only the other's patterns.
+//
+// It can see only this Bus. Another process, or another Bus with the same
+// prefix, using the same Group on the same stream still shares it, which is
+// what replicas are meant to do.
+func (b *Bus) hold(streams []string, group string) (release func(), err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.held == nil {
+		b.held = make(map[string]bool)
+	}
+	for _, s := range streams {
+		if b.held[s+"\x00"+group] {
+			return nil, fmt.Errorf("redis: a subscription on this Bus already reads stream %q as consumer group %q; "+
+				"a second one in the same group would receive only part of its events, so give it its own Group",
+				s, group)
+		}
+	}
+	for _, s := range streams {
+		b.held[s+"\x00"+group] = true
+	}
+	return func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		for _, s := range streams {
+			delete(b.held, s+"\x00"+group)
+		}
+	}, nil
+}
+
 func (b *Bus) runConsumer(ctx context.Context, stream string, sub events.Subscription) error {
-	// Create the consumer group (idempotent).
-	_ = b.ops.EnsureGroup(ctx, stream, sub.Group)
+	// Create the consumer group (idempotent). A failure is not fatal: Redis
+	// may simply be unreachable yet, and the read loop recreates the group as
+	// soon as a read reports it missing.
+	if err := b.ops.EnsureGroup(ctx, stream, sub.Group); err != nil && ctx.Err() == nil {
+		slog.Default().Warn("events: redis consumer group could not be created; it is retried when reads report it missing",
+			slog.String("stream", stream),
+			slog.String("group", sub.Group),
+			slog.String("error", err.Error()))
+	}
 
 	consumer := b.opts.ConsumerName
 	sem := make(chan struct{}, sub.Concurrency)
 	var wg sync.WaitGroup
+	drops := newDiscards()
 
 	// Reclaim messages abandoned by a consumer that died mid-delivery. Without
 	// it, XREADGROUP's ">" only ever returns never-delivered messages, so a
@@ -306,7 +398,7 @@ func (b *Bus) runConsumer(ctx context.Context, stream string, sub events.Subscri
 	claimDone := make(chan struct{})
 	go func() {
 		defer close(claimDone)
-		b.runReclaimer(ctx, stream, sub, consumer, sem, &wg)
+		b.runReclaimer(ctx, stream, sub, consumer, sem, &wg, drops)
 	}()
 
 	defer func() {
@@ -336,6 +428,23 @@ func (b *Bus) runConsumer(ctx context.Context, stream string, sub events.Subscri
 			if err == goredis.Nil || ctx.Err() != nil {
 				continue
 			}
+			// NOGROUP: the group does not exist. It was never created
+			// (Redis was unreachable when the consumer started) or it went
+			// with its stream (deleted, flushed, a failover to a replica
+			// that lacked it). No read can succeed until it is recreated,
+			// and retrying the read was all this loop used to do, for the
+			// life of the process (audit EVT-6).
+			if isNoGroup(err) {
+				gerr := b.ops.EnsureGroup(ctx, stream, sub.Group)
+				if gerr == nil {
+					slog.Default().Info("events: redis consumer group was missing and has been recreated",
+						slog.String("stream", stream),
+						slog.String("group", sub.Group))
+					bo.Reset()
+					continue
+				}
+				err = fmt.Errorf("%w (recreating the group failed: %v)", err, gerr)
+			}
 			attempt, delay, escalate := bo.Next()
 			logReadFailure(stream, attempt, delay, escalate, err)
 			if !bo.Wait(ctx, delay) {
@@ -346,7 +455,7 @@ func (b *Bus) runConsumer(ctx context.Context, stream string, sub events.Subscri
 		bo.Reset()
 
 		for _, result := range results {
-			b.dispatch(ctx, stream, sub, result.Messages, sem, &wg)
+			b.dispatch(ctx, stream, sub, result.Messages, sem, &wg, drops)
 		}
 	}
 }
@@ -374,7 +483,7 @@ func logReadFailure(stream string, attempt int, delay time.Duration, escalate bo
 // runReclaimer periodically claims messages that have been pending longer than
 // ClaimMinIdle and delivers them like any other, until ctx ends.
 func (b *Bus) runReclaimer(ctx context.Context, stream string, sub events.Subscription,
-	consumer string, sem chan struct{}, wg *sync.WaitGroup,
+	consumer string, sem chan struct{}, wg *sync.WaitGroup, drops *discards,
 ) {
 	ticker := time.NewTicker(b.opts.ClaimInterval)
 	defer ticker.Stop()
@@ -385,7 +494,7 @@ func (b *Bus) runReclaimer(ctx context.Context, stream string, sub events.Subscr
 			return
 		case <-ticker.C:
 		}
-		b.reclaimOnce(ctx, stream, sub, consumer, sem, wg)
+		b.reclaimOnce(ctx, stream, sub, consumer, sem, wg, drops)
 	}
 }
 
@@ -393,7 +502,7 @@ func (b *Bus) runReclaimer(ctx context.Context, stream string, sub events.Subscr
 // claims. The scan is cursor-paged: each call returns the cursor to resume
 // from, and "0-0" means it wrapped.
 func (b *Bus) reclaimOnce(ctx context.Context, stream string, sub events.Subscription,
-	consumer string, sem chan struct{}, wg *sync.WaitGroup,
+	consumer string, sem chan struct{}, wg *sync.WaitGroup, drops *discards,
 ) {
 	start := "0-0"
 	// Bounded rather than "until the cursor wraps": the cursor comes from the
@@ -409,7 +518,7 @@ func (b *Bus) reclaimOnce(ctx context.Context, stream string, sub events.Subscri
 		if err != nil {
 			return // transient; the next tick tries again
 		}
-		b.dispatch(ctx, stream, sub, msgs, sem, wg)
+		b.dispatch(ctx, stream, sub, msgs, sem, wg, drops)
 		if next == "" || next == "0-0" {
 			return // scan complete
 		}
@@ -430,7 +539,7 @@ const (
 // a claimed message is treated exactly like a freshly delivered one — including
 // being acked, without which it would be reclaimed again on every sweep.
 func (b *Bus) dispatch(ctx context.Context, stream string, sub events.Subscription,
-	msgs []goredis.XMessage, sem chan struct{}, wg *sync.WaitGroup,
+	msgs []goredis.XMessage, sem chan struct{}, wg *sync.WaitGroup, drops *discards,
 ) {
 	for _, msg := range msgs {
 		msgID := msg.ID
@@ -447,12 +556,32 @@ func (b *Bus) dispatch(ctx context.Context, stream string, sub events.Subscripti
 				<-sem
 				wg.Done()
 			}()
+			// Both discards below are acknowledged, as before, but no longer
+			// silently: a producer writing a different envelope, or a foreign
+			// writer on the stream, used to leave a consumer that looked
+			// healthy while dropping everything (audit EVT-13).
 			var e events.Event
 			if err := json.Unmarshal([]byte(payload), &e); err != nil {
+				drops.undecodable.report("events: redis entry could not be decoded, discarding it",
+					slog.String("stream", stream),
+					slog.String("group", sub.Group),
+					slog.String("entry_id", msgID),
+					slog.String("error", err.Error()))
 				_ = b.ops.Ack(ctx, stream, sub.Group, msgID)
 				return
 			}
 			if !matchesAny(sub.Patterns, e.Type) {
+				// On the hub this is routine: it carries every event and each
+				// subscription keeps what matches. A typed stream holds only
+				// its own type, so a mismatch there is a foreign writer or two
+				// prefixes colliding.
+				if stream != b.hubKey() {
+					drops.foreign.report("events: redis entry does not match the subscription's patterns, discarding it",
+						slog.String("stream", stream),
+						slog.String("group", sub.Group),
+						slog.String("entry_id", msgID),
+						slog.String("type", e.Type))
+				}
 				_ = b.ops.Ack(ctx, stream, sub.Group, msgID)
 				return
 			}
@@ -470,17 +599,11 @@ func (b *Bus) dispatch(ctx context.Context, stream string, sub events.Subscripti
 // Close is a no-op; close the *goredis.Client directly.
 func (b *Bus) Close() error { return nil }
 
+// isWildcard reports whether pattern uses any path.Match metacharacter. "?"
+// and "[" count as well as "*": a pattern with them names no single stream, and
+// reading the typed stream of its literal text received nothing, ever.
 func isWildcard(pattern string) bool {
-	return pattern == "*" || len(pattern) > 0 && (pattern[len(pattern)-1] == '*' || contains(pattern, '*'))
-}
-
-func contains(s string, c byte) bool {
-	for i := range len(s) {
-		if s[i] == c {
-			return true
-		}
-	}
-	return false
+	return strings.ContainsAny(pattern, "*?[")
 }
 
 func matchesAny(patterns []string, eventType string) bool {

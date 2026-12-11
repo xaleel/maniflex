@@ -28,7 +28,7 @@ func runDispatch(t *testing.T, ctx context.Context, b *Bus, sub events.Subscript
 	t.Helper()
 	sem := make(chan struct{}, 1)
 	var wg sync.WaitGroup
-	b.dispatch(ctx, "test:stream", sub, []goredis.XMessage{m}, sem, &wg)
+	b.dispatch(ctx, "test:stream", sub, []goredis.XMessage{m}, sem, &wg, newDiscards())
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
 	select {

@@ -89,6 +89,24 @@ bus.Subscribe(ctx, events.Subscription{
 })
 ```
 
+**`Group` decides who shares events.** `inproc` hands every event to every
+subscription. A broker adapter instead puts subscriptions with the same `Group`
+on the same stream, topic or queue into one consumer group, which shares the
+events among its members: what replicas of one service want, and not what two
+different handlers want. `Group` defaults to `"default"`, so give each handler
+its own:
+
+```go
+bus.Subscribe(ctx, events.Subscription{Group: "billing", Patterns: []string{"invoice.*"}, Handler: bill})
+bus.Subscribe(ctx, events.Subscription{Group: "audit", Patterns: []string{"*"}, Handler: audit})
+```
+
+`events/redis` returns an error from `Subscribe` when a subscription already
+running on the same bus reads one of the same streams in the same `Group`. It
+cannot see other processes, so two services sharing a key prefix and a `Group`
+still split each other's events. For more parallelism in one process, raise
+`Concurrency` rather than subscribing twice.
+
 For WebSocket fan-out, connect a `realtime.Hub` to the bus — see
 [Realtime / WebSockets](realtime.md).
 
@@ -395,6 +413,18 @@ prefetch window does not.
 > while its original consumer may still be working on it, so claiming early
 > means delivering twice. `Options.ConsumerName` (default hostname+pid) must be
 > stable across restarts: Redis never removes consumers from a group.
+
+> **`events/redis` picks streams by pattern, heals a missing group, and
+> reports what it discards.** A subscription with any wildcard (`*`, `?`, `[`)
+> reads only the hub and filters it against all its patterns; one with only
+> exact patterns reads each type's own stream. A consumer group that could not
+> be created at start, or that went with its stream (deleted, flushed, lost in
+> a failover), is recreated as soon as a read reports `NOGROUP`, and like any
+> new group it starts from the oldest retained entry. An entry that will not
+> decode, or a typed-stream entry of another type, is still acknowledged and
+> skipped, but logged at WARN: the first at once, then at most one line a
+> minute with a count. Skipping hub entries a subscription does not match is
+> routine and not logged.
 
 > **`events/redis` trims its streams, and trimming loses events.** Each stream
 > is capped at `Options.MaxLen` (default 100,000). Streams are not queues — an

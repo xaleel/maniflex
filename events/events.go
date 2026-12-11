@@ -96,8 +96,12 @@ var ErrPermanent = errors.New("events: permanent failure")
 
 // Subscription describes which events to consume and how to process them.
 type Subscription struct {
-	// Group is the consumer-group name for Kafka, JetStream, and Redis XREADGROUP.
-	// Ignored by in-process subscriptions.
+	// Group names the consumer group the subscription joins on a broker
+	// adapter. Subscriptions with the same Group on the same stream, topic or
+	// queue, in this process or another, share its events, each handling a
+	// part: what replicas of one service want, and not what two different
+	// handlers want, so give each handler its own Group. Default: "default".
+	// Ignored by in-process subscriptions, which each receive every event.
 	Group string
 
 	// Patterns is a list of glob-style event Type patterns.

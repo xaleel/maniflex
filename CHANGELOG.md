@@ -6,6 +6,8 @@
 - **Bugfix (behaviour change):** `events.Webhook` no longer acks a 4xx as delivered. `408`/`429` are retried, honouring `Retry-After`; other non-2xx answers return an error wrapping the new `events.ErrPermanent`, which makes `DeliverWithRetry` skip the remaining retries and dead-letter at once. **Migrate:** set `Subscription.DLQ` to keep failed deliveries.
 - **Security (behaviour change):** `events.Webhook` refuses cross-origin redirects, which re-sent the signed body and `Headers` (API keys) to the target, and spaces its retries. Adds `WebhookConfig.HTTPClient` and an opt-in `TimestampHeader` that signs `"<ts>.<body>"` as `integration.WebhookReceiver` verifies. **Migrate:** point `URL` at the final endpoint if the receiver redirects off-origin.
 - **Bugfix:** `events.Emit` logs and skips an event whose record cannot be JSON-encoded, instead of publishing it with no data; a failed in-process publish no longer logs "event dropped" when other subscribers received it.
+- **Bugfix:** the outbox relayer no longer discards database errors. A failed poll logs WARN and backs off up to 30s, with one ERROR at the ceiling; a failed row update logs ERROR with its `row_id`. A relayer that could not reach its table used to look idle.
+- **Bugfix:** the outbox relayer renews each row's lease before publishing it and skips rows another relayer has taken, so a batch outlasting the 30s lease is no longer sent twice by two replicas. Batches now ship in `created_at` order on Postgres, and `MaxAttempts` ≥ 35 no longer overflows the retry delay into a retry on every poll.
 
 ## v0.17.0 (2026-10-25)
 

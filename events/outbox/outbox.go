@@ -215,10 +215,24 @@ type RelayOptions struct {
 }
 
 // Relayer polls event_outbox and ships unshipped rows to the downstream Publisher.
+//
+// Failures are reported through slog.Default(): a poll that cannot read the
+// table is logged at WARN and the next poll backs off (up to 30s), with one
+// ERROR when the backoff reaches its ceiling; a row-state update that fails is
+// logged at ERROR with the row id. Nothing is logged for errors caused by ctx
+// ending.
 type Relayer struct {
 	bus  *Bus
 	opts RelayOptions
+	// pollBackoff paces polls while they fail. Its Min is PollInterval, so a
+	// healthy relay polls exactly as often as configured.
+	pollBackoff events.ReadBackoff
 }
+
+// relayLease is how long a claimed row stays reserved for the relayer that
+// claimed it. It is renewed before each row is published, so it only has to
+// cover one Publish call, not a whole batch.
+const relayLease = 30 * time.Second
 
 // Relay returns a Relayer that pumps unshipped outbox rows to the downstream publisher.
 // Call Relayer.Start(ctx) in a background goroutine.
@@ -232,7 +246,7 @@ func (b *Bus) Relay(opts RelayOptions) *Relayer {
 	if opts.MaxAttempts <= 0 {
 		opts.MaxAttempts = 10
 	}
-	return &Relayer{bus: b, opts: opts}
+	return &Relayer{bus: b, opts: opts, pollBackoff: events.ReadBackoff{Min: opts.PollInterval}}
 }
 
 // Start runs the relay loop until ctx is cancelled. Returns ctx.Err() on exit.
@@ -247,15 +261,58 @@ func (r *Relayer) Start(ctx context.Context) error {
 		defer t.Stop()
 		sweepTick = t.C
 	}
+	bo := r.pollBackoff
+	wait := r.opts.PollInterval
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(r.opts.PollInterval):
-			_ = r.relay(ctx) // log errors externally; transient failures should not stop the relay
+		case <-time.After(wait):
+			wait = r.opts.PollInterval
+			// A failed poll must not stop the relay, but it must not be silent
+			// either: these errors used to be discarded, so a relay that could
+			// not reach its table looked exactly like one with nothing to ship
+			// (audit EVT-1).
+			if err := r.relay(ctx); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				n, d, escalate := bo.Next()
+				wait = max(wait, d)
+				logPollFailure(n, wait, escalate, err)
+				continue
+			}
+			bo.Reset()
 		case <-sweepTick:
-			_ = r.sweep(ctx)
+			r.runSweep(ctx)
 		}
+	}
+}
+
+// logPollFailure reports a poll that could not claim or read rows. escalate
+// is true once per run of failures, when the backoff first reaches its
+// ceiling: past that point the failure is an outage, not a blip, and a single
+// ERROR says so without turning every later retry into one.
+func logPollFailure(attempt int, retryIn time.Duration, escalate bool, err error) {
+	attrs := []any{
+		slog.Int("attempt", attempt),
+		slog.Duration("retry_in", retryIn),
+		slog.String("error", err.Error()),
+	}
+	if escalate {
+		slog.Default().Error("outbox: relay failing persistently, outbox is not draining", attrs...)
+		return
+	}
+	slog.Default().Warn("outbox: relay poll failed, retrying", attrs...)
+}
+
+// runSweep deletes expired shipped rows and reports a failure. The sweep runs
+// at most once a minute, so it needs no backoff of its own.
+func (r *Relayer) runSweep(ctx context.Context) {
+	if err := r.sweep(ctx); err != nil && ctx.Err() == nil {
+		slog.Default().Warn("outbox: sweep of shipped rows failed",
+			slog.Duration("retain_shipped", r.opts.RetainShipped),
+			slog.String("error", err.Error()))
 	}
 }
 
@@ -276,7 +333,7 @@ func (r *Relayer) relay(ctx context.Context) error {
 	}
 	leaseID := fmt.Sprintf("%x", lbuf)
 	now := time.Now().UTC()
-	leaseUntil := now.Add(30 * time.Second)
+	leaseUntil := now.Add(relayLease)
 
 	if err := r.claimBatch(ctx, leaseID, leaseUntil, now); err != nil {
 		return err
@@ -284,7 +341,10 @@ func (r *Relayer) relay(ctx context.Context) error {
 
 	b := r.bus
 	rs, err := b.db.QueryContext(ctx,
-		fmt.Sprintf(`SELECT id, payload, type, attempts FROM event_outbox WHERE lease_id = %s AND shipped_at IS NULL`, b.ph(1)),
+		// ORDER BY because claimBatch's own ordering does not survive the
+		// UPDATE: Postgres returns the leased rows in heap order, which a
+		// retried row has already disturbed.
+		fmt.Sprintf(`SELECT id, payload, type, attempts FROM event_outbox WHERE lease_id = %s AND shipped_at IS NULL ORDER BY created_at`, b.ph(1)),
 		leaseID)
 	if err != nil {
 		return err
@@ -302,9 +362,45 @@ func (r *Relayer) relay(ctx context.Context) error {
 	rs.Close()
 
 	for _, p := range batch {
+		// The claim's lease covers the whole batch, but publishing it is
+		// sequential and each Publish may take its own timeout, so a slow
+		// broker can outlast the lease mid-batch. Another relayer then claims
+		// the rest, and this one used to publish them a second time (audit
+		// EVT-11). Renewing per row keeps the lease ahead of the work, and a
+		// row whose lease has passed to someone else is left to them.
+		mine, err := r.renewLease(ctx, p.id, leaseID)
+		if err != nil {
+			// The remaining rows keep this lease and are claimed again once
+			// it expires.
+			return fmt.Errorf("outbox: renew lease: %w", err)
+		}
+		if !mine {
+			continue
+		}
 		r.processRow(ctx, p)
 	}
 	return nil
+}
+
+// renewLease extends one row's lease before it is published, and reports
+// whether the row is still held by leaseID.
+func (r *Relayer) renewLease(ctx context.Context, id, leaseID string) (bool, error) {
+	b := r.bus
+	q := fmt.Sprintf(
+		`UPDATE event_outbox SET lease_until = %s WHERE id = %s AND lease_id = %s`,
+		b.ph(1), b.ph(2), b.ph(3))
+	res, err := b.db.ExecContext(ctx, q, time.Now().UTC().Add(relayLease), id, leaseID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		// A driver that cannot count affected rows cannot tell us the row
+		// was taken. Publishing anyway is what the relay did before leases
+		// were renewed, which beats never publishing at all.
+		return true, nil
+	}
+	return n > 0, nil
 }
 
 // claimBatch atomically assigns lease_id / lease_until to the next eligible batch.
@@ -427,7 +523,8 @@ func (r *Relayer) holdForRetry(ctx context.Context, id, reason string) {
 	q := fmt.Sprintf(
 		`UPDATE event_outbox SET attempts = %s, last_error = %s, next_attempt_at = %s, lease_until = NULL, lease_id = NULL WHERE id = %s`,
 		b.ph(1), b.ph(2), b.ph(3), b.ph(4))
-	_, _ = b.db.ExecContext(ctx, q, hold, reason, next, id)
+	r.writeRow(ctx, id, "could not hold exhausted row for retry; it may stay unshipped and never be claimed again",
+		q, hold, reason, next, id)
 }
 
 // handlePoison resolves a row whose payload will not decode.
@@ -481,7 +578,7 @@ func (r *Relayer) handlePoison(ctx context.Context, p pending, decodeErr error) 
 func (r *Relayer) markLastError(ctx context.Context, id, errMsg string) {
 	b := r.bus
 	q := fmt.Sprintf(`UPDATE event_outbox SET last_error = %s WHERE id = %s`, b.ph(1), b.ph(2))
-	_, _ = b.db.ExecContext(ctx, q, errMsg, id)
+	r.writeRow(ctx, id, "could not record why the row was resolved", q, errMsg, id)
 }
 
 // routeToDLQ re-publishes an event that exhausted its delivery attempts under
@@ -531,7 +628,8 @@ func (r *Relayer) routeToDLQ(ctx context.Context, e events.Event) bool {
 func (r *Relayer) markShipped(ctx context.Context, id string) {
 	b := r.bus
 	q := fmt.Sprintf(`UPDATE event_outbox SET shipped_at = %s, lease_until = NULL, lease_id = NULL WHERE id = %s`, b.ph(1), b.ph(2))
-	_, _ = b.db.ExecContext(ctx, q, time.Now().UTC(), id)
+	r.writeRow(ctx, id, "could not mark row shipped; it will be relayed again when its lease expires",
+		q, time.Now().UTC(), id)
 }
 
 func (r *Relayer) markError(ctx context.Context, id, errMsg string, attempts int) {
@@ -540,7 +638,20 @@ func (r *Relayer) markError(ctx context.Context, id, errMsg string, attempts int
 	q := fmt.Sprintf(
 		`UPDATE event_outbox SET attempts = attempts + 1, last_error = %s, next_attempt_at = %s, lease_until = NULL, lease_id = NULL WHERE id = %s`,
 		b.ph(1), b.ph(2), b.ph(3))
-	_, _ = b.db.ExecContext(ctx, q, errMsg, next, id)
+	r.writeRow(ctx, id, "could not record failed delivery attempt; the row will be retried when its lease expires",
+		q, errMsg, next, id)
+}
+
+// writeRow runs one row-state UPDATE. Its result used to be discarded, so a
+// relay whose writes were failing (a revoked grant, a read-only replica) re-sent
+// every event each time its lease expired without a word (audit EVT-1).
+// problem says what went wrong and what it means for the row.
+func (r *Relayer) writeRow(ctx context.Context, id, problem, q string, args ...any) {
+	if _, err := r.bus.db.ExecContext(ctx, q, args...); err != nil && ctx.Err() == nil {
+		slog.Default().Error("outbox: "+problem,
+			slog.String("row_id", id),
+			slog.String("error", err.Error()))
+	}
 }
 
 func (r *Relayer) sweep(ctx context.Context) error {
@@ -553,14 +664,15 @@ func (r *Relayer) sweep(ctx context.Context) error {
 
 // relayBackoff returns an exponential back-off duration capped at 10 minutes.
 // attempt is 1-based (first failure → attempt=1 → 1 s, second → 2 s, …).
+//
+// It doubles in a loop that stops at the cap rather than shifting by attempt:
+// the shift overflowed int64 at attempt 35 and produced a negative delay, which
+// scheduled the retry in the past (audit EVT-11).
 func relayBackoff(attempt int) time.Duration {
-	if attempt <= 0 {
-		attempt = 1
-	}
-	d := time.Duration(1<<uint(attempt-1)) * time.Second
 	const maxBackoff = 10 * time.Minute
-	if d > maxBackoff {
-		return maxBackoff
+	d := time.Second
+	for i := 1; i < attempt && d < maxBackoff; i++ {
+		d *= 2
 	}
-	return d
+	return min(d, maxBackoff)
 }

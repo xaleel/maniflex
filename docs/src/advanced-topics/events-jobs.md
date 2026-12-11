@@ -46,6 +46,14 @@ broker still be unreachable, and there is no record left to retry from. Use an
 `outbox.Bus` when losing an event is worse than storing one — see
 [Example 3](example-3.md) for the pattern end to end.
 
+The outbox relayer (`bus.Relay(opts).Start(ctx)`) can run on every replica.
+Each poll leases a batch, and each row's lease is renewed just before it is
+published, so a slow broker does not let a second relayer take over rows the
+first is still sending. A relayer that cannot read its table logs WARN and
+backs off from `PollInterval` up to 30s, with one ERROR when the backoff
+reaches that ceiling. A failed row update logs ERROR with the `row_id`: after a
+publish, that row will be sent again once its lease expires.
+
 If you register your own side effect from a middleware — a webhook, a cache
 invalidation — reach for `ctx.AfterCommit` rather than firing it inline:
 

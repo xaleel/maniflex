@@ -139,9 +139,10 @@ func TestDurableName_LongSubjectsStayBoundedAndUnique(t *testing.T) {
 // ── wiring ────────────────────────────────────────────────────────────────────
 
 type recordedSub struct {
-	subject string
-	queue   string
-	durable string
+	subject   string
+	queue     string
+	durable   string
+	ephemeral bool // made by Ephemeral rather than Bind
 }
 
 type fakeSubscription struct {
@@ -194,6 +195,22 @@ func (f *fakeOps) Bind(_, subject, queue, durable string, cb func(delivery)) (js
 		return nil, errors.New("bind refused")
 	}
 	f.got = append(f.got, recordedSub{subject: subject, queue: queue, durable: durable})
+	s := &fakeSubscription{}
+	f.subs = append(f.subs, s)
+	f.cbs = append(f.cbs, cb)
+	return s, nil
+}
+
+func (f *fakeOps) Ephemeral(subject string, cb func(delivery)) (jsSubscription, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
+	if subject == f.failOn {
+		return nil, errors.New("subscribe refused")
+	}
+	f.got = append(f.got, recordedSub{subject: subject, ephemeral: true})
 	s := &fakeSubscription{}
 	f.subs = append(f.subs, s)
 	f.cbs = append(f.cbs, cb)

@@ -33,8 +33,40 @@ type streamOps interface {
 	Ack(ctx context.Context, stream, group, id string) error
 }
 
+// broadcastOps is the pair of stream commands a Broadcast subscription uses.
+// It reads without a consumer group, so it shares nothing with streamOps, and
+// it is a seam of its own so a test can drive it without a server.
+type broadcastOps interface {
+	// LastID returns the ID of the newest entry in stream, or "0-0" when the
+	// stream is empty or missing.
+	LastID(ctx context.Context, stream string) (string, error)
+
+	// Read returns the entries after the ID after, blocking up to block for
+	// them to arrive.
+	Read(ctx context.Context, stream, after string, count int64, block time.Duration) ([]goredis.XStream, error)
+}
+
 // redisStreamOps is the production implementation, backed by a real client.
 type redisStreamOps struct{ client *goredis.Client }
+
+func (r redisStreamOps) LastID(ctx context.Context, stream string) (string, error) {
+	msgs, err := r.client.XRevRangeN(ctx, stream, "+", "-", 1).Result()
+	if err != nil {
+		return "", err
+	}
+	if len(msgs) == 0 {
+		return "0-0", nil
+	}
+	return msgs[0].ID, nil
+}
+
+func (r redisStreamOps) Read(ctx context.Context, stream, after string, count int64, block time.Duration) ([]goredis.XStream, error) {
+	return r.client.XRead(ctx, &goredis.XReadArgs{
+		Streams: []string{stream, after},
+		Count:   count,
+		Block:   block,
+	}).Result()
+}
 
 func (r redisStreamOps) EnsureGroup(ctx context.Context, stream, group string) error {
 	// "$" would skip everything already in the stream; "0" starts at the

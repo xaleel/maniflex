@@ -335,14 +335,19 @@ each subscription adds to the per-event fan-out cost.
 The hub is single-process by design; cross-replica fan-out is the bus's job:
 
 - **inproc** (single binary) — one hub, all clients local.
-- **redis / nats** — every replica subscribes to the bus, so an event
-  published anywhere reaches local clients on every replica. Pair with a sticky
-  load balancer so each client stays on one replica (WebSocket affinity).
+- **redis / nats / rabbitmq** — every replica's hub subscribes with
+  `Broadcast`, so an event published anywhere reaches local clients on every
+  replica. The hub joins no consumer group, so it never collides with your own
+  subscriptions. Pair with a sticky load balancer so each client stays on one
+  replica (WebSocket affinity). On NATS, the hub consumes the stream passed to
+  `nats.New` when the server holds more than one, since every stream holds the
+  subject of its `"*"`. On RabbitMQ, an event published while a replica is
+  reconnecting does not reach that replica's clients.
 - **kafka** — not supported. The hub subscribes to every event (`"*"`), and
   `events/kafka` reads exact event types only, so `NewHub` returns its error.
 
-The hub does **not** create a consumer group per connection — per-client
-filtering happens server-side, downstream of one shared bus subscription, so
+The hub does **not** subscribe to the bus per connection — per-client
+filtering happens server-side, downstream of the hub's one bus subscription, so
 broker load doesn't scale with connection count.
 
 ## Graceful shutdown

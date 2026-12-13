@@ -12,6 +12,11 @@
 //   - Subscribe.Group becomes a named durable queue, "<Prefix>.<Group>", with
 //     competing consumers. A second subscription in the same Group on one Bus is
 //     refused: the two would share the queue and each receive part of it.
+//   - A Subscription with Broadcast set has a queue of its own instead,
+//     server-named, exclusive to its connection and deleted with its channel,
+//     so every broadcast subscription receives every event and none leaves a
+//     queue behind. A reconnect declares a new one, so events published while
+//     it is down do not reach it.
 //   - Pattern matching ("invoice.*") becomes a topic-exchange binding with the
 //     routing key pattern as the binding key.
 //
@@ -145,10 +150,11 @@ type Bus struct {
 
 	// runningMu guards running and redialStop.
 	runningMu sync.Mutex
-	// running holds the queue of every live subscription with the cancel that
-	// stops it. Subscribe refuses a queue already here, and Close cancels them
-	// all before closing the connection, so none of them reads that as a drop.
-	running map[string]context.CancelFunc
+	// running holds every live subscription with the cancel that stops it.
+	// Subscribe refuses a group whose queue one of them consumes, and Close
+	// cancels them all before closing the connection, so none of them reads
+	// that as a drop.
+	running map[*subscription]context.CancelFunc
 	// redialStop ends the background redial a Publish started, while one runs.
 	redialStop context.CancelFunc
 
@@ -180,6 +186,10 @@ type connection interface {
 type consumerChannel interface {
 	ExchangeDeclare(exchange string) error
 	QueueDeclare(queue string) error
+	// QueueDeclareTemporary declares a server-named queue that only this
+	// connection can use and that is deleted once its consumer goes, and
+	// returns its name.
+	QueueDeclareTemporary() (string, error)
 	QueueBind(queue, bindingKey, exchange string) error
 	Qos(prefetch int) error
 	Consume(queue string) (<-chan amqp.Delivery, error)
@@ -197,6 +207,11 @@ func (a amqpConsumerChannel) ExchangeDeclare(exchange string) error {
 func (a amqpConsumerChannel) QueueDeclare(queue string) error {
 	_, err := a.ch.QueueDeclare(queue, true, false, false, false, nil)
 	return err
+}
+
+func (a amqpConsumerChannel) QueueDeclareTemporary() (string, error) {
+	q, err := a.ch.QueueDeclare("", false, true, true, false, nil)
+	return q.Name, err
 }
 
 func (a amqpConsumerChannel) QueueBind(queue, bindingKey, exchange string) error {
@@ -536,8 +551,9 @@ func (b *Bus) PublishBatch(ctx context.Context, es []events.Event) error {
 //
 // It returns an error if another subscription on this Bus is running in the
 // same Group, which would consume the same queue, and ErrBusClosed after
-// Close. The subscription stops when Cancel is called, when ctx ends, or at
-// Close.
+// Close. A Broadcast subscription declares a temporary queue of its own
+// instead, so it is never refused; see the package documentation. The
+// subscription stops when Cancel is called, when ctx ends, or at Close.
 func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Cancel, error) {
 	if sub.Concurrency <= 0 {
 		sub.Concurrency = 1
@@ -548,15 +564,19 @@ func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Ca
 	if sub.Backoff == nil {
 		sub.Backoff = func(n int) time.Duration { return time.Duration(n) * time.Second }
 	}
-	if sub.Group == "" {
+	if sub.Group == "" && !sub.Broadcast {
 		sub.Group = "default"
 	}
 	if len(sub.Patterns) == 0 {
 		sub.Patterns = []string{"*"}
 	}
 
-	// A durable queue per consumer group.
-	s := &subscription{Subscription: sub, queue: b.queueName(sub.Group), drops: newDiscards()}
+	// A durable queue per consumer group, or a temporary one per session.
+	s := &subscription{Subscription: sub, drops: newDiscards()}
+	if !sub.Broadcast {
+		s.durable = b.queueName(sub.Group)
+		s.queue = s.durable
+	}
 
 	cctx, cancel := context.WithCancel(ctx)
 	if err := b.hold(s, cancel); err != nil {
@@ -569,7 +589,7 @@ func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Ca
 	// is more useful than retrying it forever in the background.
 	ch, deliveries, err := b.openSubscription(b.currentConn(), s)
 	if err != nil {
-		b.release(s.queue)
+		b.release(s)
 		cancel()
 		return nil, err
 	}
@@ -577,7 +597,7 @@ func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Ca
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		defer b.release(s.queue)
+		defer b.release(s)
 		defer cancel()
 		b.consume(cctx, s, ch, deliveries)
 	}()
@@ -595,41 +615,52 @@ func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Ca
 // runs.
 type subscription struct {
 	events.Subscription
+	// durable is the queue of a group subscription, the same in every
+	// session. Empty for a Broadcast one.
+	durable string
+	// queue is the queue the current session consumes: durable, or the
+	// temporary queue a Broadcast subscription declared for it. Only the
+	// subscription's own loop changes it.
 	queue string
 	drops *discards
 }
 
-// hold reserves s's queue for this subscription, or refuses it. Two consumers
-// on one queue take turns at its messages, so each would see part of the
-// events and acknowledge the rest away as not its own. stop is what Close
-// cancels.
+// hold registers s as running, or refuses it when it is a group subscription
+// whose queue another one consumes. Two consumers on one queue take turns at
+// its messages, so each would see part of the events and acknowledge the rest
+// away as not its own. stop is what Close cancels.
 func (b *Bus) hold(s *subscription, stop context.CancelFunc) error {
 	b.runningMu.Lock()
 	defer b.runningMu.Unlock()
 	if b.closed.Load() {
 		return ErrBusClosed
 	}
-	if _, taken := b.running[s.queue]; taken {
-		return fmt.Errorf("rabbitmq: a subscription on this Bus already consumes queue %q (group %q); "+
-			"a second one would receive only part of its events, so give it its own Group", s.queue, s.Group)
+	if s.durable != "" {
+		for other := range b.running {
+			if other.durable == s.durable {
+				return fmt.Errorf("rabbitmq: a subscription on this Bus already consumes queue %q (group %q); "+
+					"a second one would receive only part of its events, so give it its own Group", s.durable, s.Group)
+			}
+		}
 	}
 	if b.running == nil {
-		b.running = make(map[string]context.CancelFunc)
+		b.running = make(map[*subscription]context.CancelFunc)
 	}
-	b.running[s.queue] = stop
+	b.running[s] = stop
 	return nil
 }
 
-// release frees a queue hold taken by hold.
-func (b *Bus) release(queue string) {
+// release unregisters a subscription registered by hold.
+func (b *Bus) release(s *subscription) {
 	b.runningMu.Lock()
 	defer b.runningMu.Unlock()
-	delete(b.running, queue)
+	delete(b.running, s)
 }
 
 // openSubscription opens a channel on conn and gets it consuming: exchange,
-// queue, bindings, prefetch bound, Consume. Every reconnect repeats the whole
-// sequence, because a fresh channel knows none of it.
+// queue, bindings, prefetch bound and Consume, in the order consumeDurable or
+// consumeTemporary gives. Every reconnect repeats the whole sequence, because
+// a fresh channel knows none of it.
 func (b *Bus) openSubscription(conn connection, s *subscription) (consumerChannel, <-chan amqp.Delivery, error) {
 	ch, err := b.openConsumer(conn)
 	if err != nil {
@@ -639,31 +670,88 @@ func (b *Bus) openSubscription(conn connection, s *subscription) (consumerChanne
 		ch.Close()
 		return nil, nil, err
 	}
-	if err := ch.QueueDeclare(s.queue); err != nil {
-		ch.Close()
-		return nil, nil, fmt.Errorf("rabbitmq: declare queue: %w", err)
+	var deliveries <-chan amqp.Delivery
+	if s.Broadcast {
+		deliveries, err = b.consumeTemporary(ch, s)
+	} else {
+		deliveries, err = b.consumeDurable(ch, s)
 	}
+	if err != nil {
+		ch.Close()
+		return nil, nil, err
+	}
+	return ch, deliveries, nil
+}
+
+// consumeDurable declares the group's queue, binds it and consumes it.
+func (b *Bus) consumeDurable(ch consumerChannel, s *subscription) (<-chan amqp.Delivery, error) {
+	if err := ch.QueueDeclare(s.durable); err != nil {
+		return nil, fmt.Errorf("rabbitmq: declare queue: %w", err)
+	}
+	s.queue = s.durable
+	if err := b.bind(ch, s); err != nil {
+		return nil, err
+	}
+	if err := b.setPrefetch(ch, s); err != nil {
+		return nil, err
+	}
+	return startConsuming(ch, s.queue)
+}
+
+// consumeTemporary declares a queue for this session and consumes it before
+// binding it. RabbitMQ deletes an auto-delete queue when its last consumer
+// goes, but never one that has had none: bound first, a queue whose later
+// bind, prefetch or Consume failed stayed on the broker, bound to the patterns
+// bound so far and filling with their events, until the connection closed,
+// and each failed reconnect attempt left another. Consuming first, closing
+// the channel takes the consumer, and so the queue, with it. A failed Consume
+// still leaves the queue, unbound and empty, until the connection closes.
+func (b *Bus) consumeTemporary(ch consumerChannel, s *subscription) (<-chan amqp.Delivery, error) {
+	if err := b.setPrefetch(ch, s); err != nil {
+		return nil, err
+	}
+	queue, err := ch.QueueDeclareTemporary()
+	if err != nil {
+		return nil, fmt.Errorf("rabbitmq: declare queue: %w", err)
+	}
+	s.queue = queue
+	deliveries, err := startConsuming(ch, s.queue)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.bind(ch, s); err != nil {
+		return nil, err
+	}
+	return deliveries, nil
+}
+
+func (b *Bus) bind(ch consumerChannel, s *subscription) error {
 	for _, pattern := range s.Patterns {
 		bindKey := patternToBindingKey(pattern)
 		if err := ch.QueueBind(s.queue, bindKey, b.exchange()); err != nil {
-			ch.Close()
-			return nil, nil, fmt.Errorf("rabbitmq: bind %q: %w", bindKey, err)
+			return fmt.Errorf("rabbitmq: bind %q: %w", bindKey, err)
 		}
 	}
-	// Bound what the broker may push at this consumer. Without it prefetch is
-	// unlimited: the broker sends the whole queue, the process holds every
-	// message it has not yet acked, and a backlog it never asked for becomes
-	// its memory problem (blocker B2).
+	return nil
+}
+
+// setPrefetch bounds what the broker may push at the consumer Consume starts
+// next. Without it prefetch is unlimited: the broker sends the whole queue,
+// the process holds every message it has not yet acked, and a backlog it
+// never asked for becomes its memory problem (blocker B2).
+func (b *Bus) setPrefetch(ch consumerChannel, s *subscription) error {
 	if err := ch.Qos(b.prefetchFor(s.Subscription)); err != nil {
-		ch.Close()
-		return nil, nil, fmt.Errorf("rabbitmq: set prefetch: %w", err)
+		return fmt.Errorf("rabbitmq: set prefetch: %w", err)
 	}
-	deliveries, err := ch.Consume(s.queue)
+	return nil
+}
+
+func startConsuming(ch consumerChannel, queue string) (<-chan amqp.Delivery, error) {
+	deliveries, err := ch.Consume(queue)
 	if err != nil {
-		ch.Close()
-		return nil, nil, fmt.Errorf("rabbitmq: consume: %w", err)
+		return nil, fmt.Errorf("rabbitmq: consume: %w", err)
 	}
-	return ch, deliveries, nil
+	return deliveries, nil
 }
 
 // consume runs the delivery loop, rebuilding the subscription when the broker

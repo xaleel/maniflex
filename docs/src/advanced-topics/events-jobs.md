@@ -109,6 +109,29 @@ cannot see other processes, so two services
 sharing a prefix and a `Group` still split each other's events. For more parallelism in one process, raise
 `Concurrency` rather than subscribing twice.
 
+**`Broadcast` gives every subscription every event.** It is for state each
+replica keeps for itself, such as a local cache or the clients connected to it:
+every broadcast subscription to an event, on every replica, receives it.
+`Group` is ignored, so a broadcast subscription is never refused.
+
+```go
+bus.Subscribe(ctx, events.Subscription{Broadcast: true, Patterns: []string{"price.*"}, Handler: dropCachedPrice})
+```
+
+The broker keeps nothing for a broadcast subscription, so it receives only
+what is published while it runs:
+
+- `events/redis` reads without a consumer group, from the newest entry, and
+  after a dropped connection carries on from where it stopped.
+- `events/nats` uses an ordered consumer per subject. nats.go recreates it
+  where it stopped if messages go missing or the connection drops, and the
+  server deletes it once the subscription ends.
+- `events/rabbitmq` consumes a temporary queue that RabbitMQ deletes with its
+  connection, so a reconnect starts a new one and misses what was published
+  in between.
+- `events/kafka` refuses it with an error.
+- `inproc` subscriptions already receive every event.
+
 For WebSocket fan-out, connect a `realtime.Hub` to the bus — see
 [Realtime / WebSockets](realtime.md).
 
@@ -498,12 +521,17 @@ prefetch window does not.
 > NATS) ship as their own Go modules — `go get github.com/xaleel/maniflex/events/nats`
 > — so the core module stays dependency-light. Pin each one explicitly in `go.mod`.
 
-> **NATS: one bus binds one JetStream stream.** `nats.New(nc, stream)` ties a bus
-> to a single stream for both publish and subscribe, and JetStream rejects two
-> streams whose subjects overlap. A service that publishes its own subjects while
-> consuming another service's subjects needs a stream-ownership decision — either
-> a shared stream, or consume from the owning service's stream. Create the stream
-> yourself (scoped to your business subjects, not `">"`); `New` does not create it.
+> **NATS: which JetStream stream a subscription consumes.** The one stream
+> that holds its subject. When several do, it is the stream passed to
+> `nats.New(nc, stream)`, and `Subscribe` returns an error naming them if that
+> stream is not one of them. Every stream holds `">"`, the subject of the pattern
+> `"*"` that `realtime.Hub` subscribes with, so on a server with more than one
+> stream, pass `New` the right one. `Publish` goes to whichever stream holds the
+> event's subject, and JetStream rejects two streams whose subjects overlap. A
+> service that publishes its own subjects while consuming another service's
+> subjects needs a stream-ownership decision — either a shared stream, or consume
+> from the owning service's stream. Create the stream yourself (scoped to your
+> business subjects, not `">"`); `New` does not create it.
 
 > **NATS durable names changed, and `Group` now works.** `Subscription.Group`
 > becomes a JetStream queue group, so replicas sharing a `Group` share the work

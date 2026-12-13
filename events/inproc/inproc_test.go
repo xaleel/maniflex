@@ -294,3 +294,41 @@ func TestInproc_ConcurrencyLimit(t *testing.T) {
 		t.Fatalf("max concurrent handlers = %d; want <= %d (E5: inproc ignores sub.Concurrency)", max, concurrency)
 	}
 }
+
+// MUST STILL WORK: every in-process subscription receives every matching
+// event, so Broadcast changes nothing here, and neither does sharing a Group.
+func TestInproc_Broadcast_ReceivesEveryEvent(t *testing.T) {
+	bus := inproc.New()
+	t.Cleanup(func() { _ = bus.Close() })
+	var plain, broadcast atomic.Int32
+	for _, s := range []struct {
+		broadcast bool
+		n         *atomic.Int32
+	}{{false, &plain}, {true, &broadcast}} {
+		cancel, err := bus.Subscribe(context.Background(), events.Subscription{
+			Group:     "same",
+			Patterns:  []string{"widget.*"},
+			Broadcast: s.broadcast,
+			Handler: func(context.Context, events.Event) error {
+				s.n.Add(1)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("Subscribe(broadcast=%v): %v", s.broadcast, err)
+		}
+		t.Cleanup(cancel)
+	}
+	for i := range 3 {
+		if err := bus.Publish(context.Background(), makeEvent(string(rune('a'+i)), "widget.made")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for plain.Load() < 3 || broadcast.Load() < 3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("plain received %d, broadcast %d; want 3 each", plain.Load(), broadcast.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}

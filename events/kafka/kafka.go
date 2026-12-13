@@ -227,7 +227,13 @@ func (b *Bus) PublishBatch(ctx context.Context, es []events.Event) error {
 // give each handler its own Group, or raise Concurrency for more parallelism
 // in one. The pair is free again once Cancel returns or ctx has ended.
 // Subscriptions in other processes are not visible here.
+//
+// A Broadcast subscription is refused with an error: every reader here is a
+// member of a consumer group.
 func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Cancel, error) {
+	if sub.Broadcast {
+		return nil, fmt.Errorf("kafka: Broadcast subscriptions are not supported")
+	}
 	topics, err := b.subscriptionTopics(sub.Patterns)
 	if err != nil {
 		return nil, err

@@ -223,8 +223,12 @@ func NewHub(cfg HubConfig) (*Hub, error) {
 
 	h := &Hub{cfg: cfg, resume: cfg.ResumeStore}
 
+	// Broadcast, because each replica's hub serves its own clients and so needs
+	// every event. In a consumer group the replicas shared the events, and each
+	// reached only the clients of the replica that received it.
 	cancel, err := cfg.Bus.Subscribe(context.Background(), events.Subscription{
 		Patterns:    []string{"*"},
+		Broadcast:   true,
 		Concurrency: 1,
 		Handler: func(_ context.Context, e events.Event) error {
 			h.fanout(e)

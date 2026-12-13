@@ -44,6 +44,16 @@
 //
 // Each event is written to two streams — its own and the hub — in one
 // MULTI/EXEC transaction, so the two cannot disagree about whether it happened.
+//
+// # Broadcast
+//
+// A Subscription with Broadcast set reads its streams with XREAD instead of a
+// consumer group, from the newest entry when Subscribe is called, so every
+// broadcast subscription receives every entry and Redis keeps nothing for
+// any of them: no group, no consumer, no pending list. Nothing is acknowledged
+// or reclaimed. After a failed read it resumes from the last entry it
+// received, so it also receives what was published meanwhile, unless MaxLen
+// has trimmed it.
 package redis
 
 import (
@@ -128,6 +138,7 @@ type Options struct {
 type Bus struct {
 	client *goredis.Client
 	ops    streamOps
+	bcast  broadcastOps
 	prefix string
 	opts   Options
 
@@ -165,6 +176,7 @@ func New(client *goredis.Client, prefix string, opts ...Options) *Bus {
 	return &Bus{
 		client: client,
 		ops:    redisStreamOps{client: client},
+		bcast:  redisStreamOps{client: client},
 		prefix: prefix,
 		opts:   o,
 	}
@@ -270,6 +282,9 @@ func (b *Bus) PublishBatch(ctx context.Context, es []events.Event) error {
 // entries meant for the other. Give each subscription its own Group, and use
 // Concurrency rather than a second subscription for parallelism.
 //
+// A Broadcast subscription reads the same streams without a consumer group, so
+// it is never refused; see the package documentation.
+//
 // Returns a Cancel function that stops all goroutines for this subscription.
 func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Cancel, error) {
 	if sub.Concurrency <= 0 {
@@ -281,11 +296,14 @@ func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Ca
 	if sub.Backoff == nil {
 		sub.Backoff = func(n int) time.Duration { return time.Duration(n) * time.Second }
 	}
-	if sub.Group == "" {
-		sub.Group = "default"
-	}
 	if len(sub.Patterns) == 0 {
 		sub.Patterns = []string{"*"}
+	}
+	if sub.Broadcast {
+		return b.subscribeBroadcast(ctx, sub), nil
+	}
+	if sub.Group == "" {
+		sub.Group = "default"
 	}
 
 	streams := b.consumerStreams(sub.Patterns)
@@ -317,6 +335,68 @@ func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Ca
 		cancel()
 		wg.Wait()
 	}, nil
+}
+
+// subscribeBroadcast starts a group-less reader on each of sub's streams.
+//
+// Where each starts is looked up before Subscribe returns, so an event
+// published after it has is delivered. A lookup that fails is left to the
+// reader, which retries it with the read; while Redis cannot be reached,
+// nothing can be published to it either.
+func (b *Bus) subscribeBroadcast(ctx context.Context, sub events.Subscription) events.Cancel {
+	cctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	for _, stream := range b.consumerStreams(sub.Patterns) {
+		after, err := b.bcast.LastID(cctx, stream)
+		if err != nil {
+			after = ""
+		}
+		wg.Go(func() { b.runBroadcast(cctx, stream, after, sub) })
+	}
+	return func() {
+		cancel()
+		wg.Wait()
+	}
+}
+
+// runBroadcast reads stream from the entry after `after` until ctx ends,
+// dispatching what it reads. An empty after is looked up first.
+func (b *Bus) runBroadcast(ctx context.Context, stream, after string, sub events.Subscription) {
+	sem := make(chan struct{}, sub.Concurrency)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	drops := newDiscards()
+	var bo events.ReadBackoff
+
+	for ctx.Err() == nil {
+		var results []goredis.XStream
+		var err error
+		if after == "" {
+			after, err = b.bcast.LastID(ctx, stream)
+		}
+		if err == nil {
+			results, err = b.bcast.Read(ctx, stream, after, int64(sub.Concurrency*2), time.Second)
+		}
+		if err != nil {
+			// goredis.Nil is the block timeout expiring with nothing to read.
+			if err == goredis.Nil || ctx.Err() != nil {
+				continue
+			}
+			attempt, delay, escalate := bo.Next()
+			logReadFailure(stream, attempt, delay, escalate, err)
+			if !bo.Wait(ctx, delay) {
+				return
+			}
+			continue
+		}
+		bo.Reset()
+		for _, result := range results {
+			if n := len(result.Messages); n > 0 {
+				after = result.Messages[n-1].ID
+			}
+			b.dispatch(ctx, stream, sub, result.Messages, sem, &wg, drops)
+		}
+	}
 }
 
 // consumerStreams returns the streams a subscription reads. Any wildcard
@@ -541,6 +621,13 @@ const (
 func (b *Bus) dispatch(ctx context.Context, stream string, sub events.Subscription,
 	msgs []goredis.XMessage, sem chan struct{}, wg *sync.WaitGroup, drops *discards,
 ) {
+	// A broadcast subscription read outside any group, so there is nothing to
+	// acknowledge to.
+	ack := func(id string) {
+		if !sub.Broadcast {
+			_ = b.ops.Ack(ctx, stream, sub.Group, id)
+		}
+	}
 	for _, msg := range msgs {
 		msgID := msg.ID
 		payload, _ := msg.Values["payload"].(string)
@@ -567,7 +654,7 @@ func (b *Bus) dispatch(ctx context.Context, stream string, sub events.Subscripti
 					slog.String("group", sub.Group),
 					slog.String("entry_id", msgID),
 					slog.String("error", err.Error()))
-				_ = b.ops.Ack(ctx, stream, sub.Group, msgID)
+				ack(msgID)
 				return
 			}
 			if !matchesAny(sub.Patterns, e.Type) {
@@ -582,7 +669,7 @@ func (b *Bus) dispatch(ctx context.Context, stream string, sub events.Subscripti
 						slog.String("entry_id", msgID),
 						slog.String("type", e.Type))
 				}
-				_ = b.ops.Ack(ctx, stream, sub.Group, msgID)
+				ack(msgID)
 				return
 			}
 			// Acknowledge only what was settled. An abandoned delivery, or one
@@ -590,7 +677,7 @@ func (b *Bus) dispatch(ctx context.Context, stream string, sub events.Subscripti
 			// reclaim sweep brings it back rather than the event being lost to
 			// an ack that claimed work nobody did (audit C5).
 			if events.DeliverWithRetry(ctx, b, sub, e) {
-				_ = b.ops.Ack(ctx, stream, sub.Group, msgID)
+				ack(msgID)
 			}
 		}()
 	}

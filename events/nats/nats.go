@@ -10,6 +10,13 @@
 // the same Group shares the work and each event is handled once by the group —
 // the same meaning Group has in the Kafka and Redis adapters.
 //
+// A Subscription with Broadcast set uses an ordered consumer instead: one per
+// subject, ephemeral, starting at the messages published after Subscribe,
+// unacknowledged, and removed by the server once the subscription ends, so
+// every broadcast subscription receives every message and none leaves a
+// durable behind. nats.go recreates the consumer from where it left off if
+// messages go missing or the connection drops.
+//
 // # Concurrency and backpressure
 //
 // Subscription.Concurrency bounds how many handlers run at once per
@@ -66,6 +73,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -93,6 +101,9 @@ type jsOps interface {
 	EnsureConsumer(subject, queue, durable string) (stream string, ackWait time.Duration, err error)
 	// Bind subscribes to an existing durable as a member of queue.
 	Bind(stream, subject, queue, durable string, cb func(delivery)) (jsSubscription, error)
+	// Ephemeral subscribes to subject through an ordered consumer that starts
+	// at the next message published and takes no acknowledgements.
+	Ephemeral(subject string, cb func(delivery)) (jsSubscription, error)
 }
 
 // delivery is the part of a JetStream message the dispatch uses, so a test can
@@ -124,6 +135,47 @@ func (d natsDelivery) seq() uint64 {
 type jetStreamOps struct {
 	nc *natsclient.Conn
 	js natsclient.JetStreamContext
+	// stream is New's stream argument, used only when several streams hold a
+	// subject; see streamFor.
+	stream string
+}
+
+// streamFor returns the stream a consumer on subject belongs in: the one
+// stream holding subject, or the Bus's own stream when several do.
+//
+// The lookup by subject comes first, as it did in nats.go, because New's
+// stream argument went unused until several streams could hold a subject, so
+// a wrong name in it went unnoticed and must keep working where it did. That
+// lookup refuses unless exactly one stream holds the subject, and ">" (the
+// pattern "*", which realtime.Hub subscribes with) is held by every stream on
+// the server, so a second stream, even another application's, made every such
+// Subscribe fail.
+func (o jetStreamOps) streamFor(subject string) (string, error) {
+	stream, err := o.js.StreamNameBySubject(subject)
+	if !errors.Is(err, natsclient.ErrNoMatchingStream) {
+		return stream, err
+	}
+	// The list's own errors are not reported, so a failed one reads as no
+	// stream and the lookup's error stands.
+	var holding []string
+	if names := o.js.StreamNames(natsclient.StreamListFilter(subject)); names != nil {
+		for name := range names {
+			holding = append(holding, name)
+		}
+	}
+	if slices.Contains(holding, o.stream) {
+		return o.stream, nil
+	}
+	switch len(holding) {
+	case 0:
+		return "", err
+	case 1:
+		// Created since the lookup.
+		return holding[0], nil
+	}
+	slices.Sort(holding)
+	return "", fmt.Errorf("%w: streams %s all hold subject %q, and the Bus's stream %q is not one of them; "+
+		"pass New the one to consume from", natsclient.ErrNoMatchingStream, strings.Join(holding, ", "), subject, o.stream)
 }
 
 // EnsureConsumer creates the consumer itself rather than letting
@@ -133,11 +185,9 @@ type jetStreamOps struct {
 // bound to it (audit EVT-9).
 //
 // The config is the one nats.go gives a consumer it creates, so durables made
-// by earlier versions are reused as they are. The stream is looked up by
-// subject, as nats.go did, rather than taken from New's stream argument, which
-// no earlier version used.
+// by earlier versions are reused as they are.
 func (o jetStreamOps) EnsureConsumer(subject, queue, durable string) (string, time.Duration, error) {
-	stream, err := o.js.StreamNameBySubject(subject)
+	stream, err := o.streamFor(subject)
 	if err != nil {
 		return "", 0, err
 	}
@@ -180,6 +230,26 @@ func (o jetStreamOps) Bind(stream, subject, queue, durable string, cb func(deliv
 	return ns, nil
 }
 
+// Ephemeral lets nats.go create the consumer, which it deletes on Unsubscribe
+// and Drain: what a broadcast subscription wants, and what EnsureConsumer
+// exists to avoid for a durable. The stream is passed rather than left to
+// nats.go, whose own lookup refuses a subject that several streams hold.
+func (o jetStreamOps) Ephemeral(subject string, cb func(delivery)) (jsSubscription, error) {
+	stream, err := o.streamFor(subject)
+	if err != nil {
+		return nil, err
+	}
+	ns, err := o.js.Subscribe(subject, func(m *natsclient.Msg) { cb(natsDelivery{m}) },
+		natsclient.BindStream(stream),
+		natsclient.OrderedConsumer(),
+		natsclient.DeliverNew(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	return ns, nil
+}
+
 // Bus is a NATS JetStream event bus.
 type Bus struct {
 	nc     *natsclient.Conn
@@ -195,7 +265,10 @@ type Bus struct {
 
 // New creates a NATS JetStream Bus. stream is the name of a JetStream stream
 // that you must create yourself before using the bus — New does not create it
-// (it only obtains a JetStreamContext). Subject prefix uses dot notation: event
+// (it only obtains a JetStreamContext). A subscription consumes from the one
+// stream that holds its subject, and from stream when several do: every stream
+// on the server holds ">", the subject of the pattern "*", which
+// realtime.Hub subscribes with. Subject prefix uses dot notation: event
 // Type "invoice.created" maps to subject "invoice.created" (subscribed as
 // "invoice.>" for wildcard).
 //
@@ -214,7 +287,7 @@ func New(nc *natsclient.Conn, stream string) (*Bus, error) {
 	if err != nil {
 		return nil, fmt.Errorf("nats: jetstream context: %w", err)
 	}
-	return &Bus{nc: nc, js: js, ops: jetStreamOps{nc: nc, js: js}, stream: stream}, nil
+	return &Bus{nc: nc, js: js, ops: jetStreamOps{nc: nc, js: js, stream: stream}, stream: stream}, nil
 }
 
 // Publish publishes e to the JetStream subject derived from e.Type.
@@ -262,6 +335,9 @@ func (b *Bus) PublishBatch(ctx context.Context, es []events.Event) error {
 // redelivered to another member mid-run. An unsettled message is redelivered
 // on AckWait.
 //
+// A Broadcast subscription has an ephemeral consumer per subject instead and
+// acknowledges nothing; see the package documentation. It is never refused.
+//
 // The subscription stops when Cancel is called or ctx ends. Cancel returns once
 // the in-flight handlers have, which see their context cancelled.
 func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Cancel, error) {
@@ -274,7 +350,7 @@ func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Ca
 	if sub.Backoff == nil {
 		sub.Backoff = func(n int) time.Duration { return time.Duration(n) * time.Second }
 	}
-	if sub.Group == "" {
+	if sub.Group == "" && !sub.Broadcast {
 		sub.Group = "default"
 	}
 	if len(sub.Patterns) == 0 {
@@ -299,9 +375,12 @@ func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Ca
 			durables = append(durables, durableName(sub.Group, subject))
 		}
 	}
-	release, err := b.hold(durables, sub.Group)
-	if err != nil {
-		return nil, err
+	release := func() {}
+	if !sub.Broadcast {
+		var err error
+		if release, err = b.hold(durables, sub.Group); err != nil {
+			return nil, err
+		}
 	}
 
 	cctx, cancel := context.WithCancel(ctx)
@@ -330,21 +409,25 @@ func (b *Bus) Subscribe(ctx context.Context, sub events.Subscription) (events.Ca
 		})
 	}
 
-	for i, subject := range subjects {
-		durable := durables[i]
-		stream, ackWait, err := b.ops.EnsureConsumer(subject, queue, durable)
-		if err == nil {
-			var ns jsSubscription
-			ns, err = b.ops.Bind(stream, subject, queue, durable, func(d delivery) {
-				c.dispatch(d, durable, ackWait)
-			})
-			if err == nil {
-				subs = append(subs, ns)
-				continue
-			}
+	open := func(subject, durable string) (jsSubscription, error) {
+		if sub.Broadcast {
+			return b.ops.Ephemeral(subject, func(d delivery) { c.dispatch(d, "", 0) })
 		}
-		stop()
-		return nil, fmt.Errorf("nats: subscribe %q: %w", subject, err)
+		stream, ackWait, err := b.ops.EnsureConsumer(subject, queue, durable)
+		if err != nil {
+			return nil, err
+		}
+		return b.ops.Bind(stream, subject, queue, durable, func(d delivery) {
+			c.dispatch(d, durable, ackWait)
+		})
+	}
+	for i, subject := range subjects {
+		ns, err := open(subject, durables[i])
+		if err != nil {
+			stop()
+			return nil, fmt.Errorf("nats: subscribe %q: %w", subject, err)
+		}
+		subs = append(subs, ns)
 	}
 
 	// Registered last, so a ctx that has already ended stops a subscription
@@ -410,7 +493,7 @@ func (c *consumer) dispatch(d delivery, durable string, ackWait time.Duration) {
 			slog.String("subject", d.subject()), slog.String("group", c.sub.Group),
 			slog.String("durable", durable), slog.Uint64("stream_seq", d.seq()),
 			slog.String("error", err.Error()))
-		_ = d.ack()
+		c.ack(d)
 		return
 	}
 	if !matchesAny(c.sub.Patterns, e.Type) {
@@ -418,7 +501,7 @@ func (c *consumer) dispatch(d delivery, durable string, ackWait time.Duration) {
 			slog.String("subject", d.subject()), slog.String("group", c.sub.Group),
 			slog.String("durable", durable), slog.Uint64("stream_seq", d.seq()),
 			slog.String("type", e.Type))
-		_ = d.ack()
+		c.ack(d)
 		return
 	}
 	// Take the slot before spawning, never inside the goroutine. Blocking here
@@ -458,9 +541,17 @@ func (c *consumer) dispatch(d delivery, durable string, ackWait time.Duration) {
 		// Acknowledge only what was settled; an unacked message comes back on
 		// AckWait rather than being lost (audit C5).
 		if settled {
-			_ = d.ack()
+			c.ack(d)
 		}
 	}()
+}
+
+// ack acknowledges d, unless the subscription is a broadcast one, whose
+// ordered consumer takes no acknowledgements.
+func (c *consumer) ack(d delivery) {
+	if !c.sub.Broadcast {
+		_ = d.ack()
+	}
 }
 
 // defaultAckWait is the server's AckWait when a consumer does not set one.

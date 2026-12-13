@@ -101,8 +101,27 @@ type Subscription struct {
 	// queue, in this process or another, share its events, each handling a
 	// part: what replicas of one service want, and not what two different
 	// handlers want, so give each handler its own Group. Default: "default".
-	// Ignored by in-process subscriptions, which each receive every event.
+	// Ignored by in-process subscriptions, which each receive every event,
+	// and by Broadcast ones.
 	Group string
+
+	// Broadcast makes the subscription receive every matching event instead
+	// of sharing them with its Group, which is then ignored: every broadcast
+	// subscription to an event, in this process and in every other, receives
+	// it. It is for state each replica keeps for itself, such as the clients
+	// connected to that replica's realtime.Hub.
+	//
+	// Nothing is kept on the broker for a broadcast subscription, so it
+	// receives only events published while it runs: none from before
+	// Subscribe, and possibly not those published while it reconnects to the
+	// broker. A delivery that still fails after MaxRetry is dead-lettered by
+	// each subscription it failed in.
+	//
+	// events/redis, events/nats and events/rabbitmq support it, and
+	// in-process subscriptions already receive every event. events/kafka
+	// refuses it with an error. A Bus that predates this field ignores it, and
+	// the subscription then shares its Group's events.
+	Broadcast bool
 
 	// Patterns is a list of glob-style event Type patterns.
 	// "invoice.*" matches "invoice.created", "invoice.updated", etc.

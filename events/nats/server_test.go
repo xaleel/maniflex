@@ -15,8 +15,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -361,4 +364,195 @@ func TestServer_SlowHandlerIsNotRedeliveredMidRun(t *testing.T) {
 	if n := calls.Load(); n != 1 {
 		t.Errorf("handler ran %d times for one message: it was redelivered while still running", n)
 	}
+}
+
+func broadcastNATS(t *testing.T, b *Bus, h events.Handler, patterns ...string) events.Cancel {
+	t.Helper()
+	cancel, err := b.Subscribe(context.Background(), events.Subscription{Broadcast: true, Patterns: patterns, Handler: h})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cancel)
+	return cancel
+}
+
+func (e *jsEnv) consumerCount(t *testing.T) int {
+	t.Helper()
+	info, err := e.js.StreamInfo(e.stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.State.Consumers
+}
+
+// The realtime hub's case: each replica's Broadcast subscription receives
+// every event, beside the app's own subscription in the default group. Group
+// subscriptions would have split the events between the replicas, and the
+// app's would have been refused.
+func TestServer_BroadcastReachesEveryReplica(t *testing.T) {
+	env := jetStream(t)
+	a, b := env.bus(t), env.bus(t)
+	all := env.typ("*")
+	gotA, gotB, app := make(chan string, 16), make(chan string, 16), make(chan string, 16)
+	broadcastNATS(t, a, collect(gotA), all)
+	broadcastNATS(t, b, collect(gotB), all)
+	subscribeNATS(t, a, "", collect(app), all)
+
+	ids := []string{"e0", "e1", "e2", "e3", "e4", "e5"}
+	for _, id := range ids {
+		env.publish(t, a, env.typ("widget.made"), id)
+	}
+	expectIDs(t, gotA, ids...)
+	expectIDs(t, gotB, ids...)
+	expectIDs(t, app, ids...)
+}
+
+// It starts at the events published after Subscribe: an ephemeral consumer
+// with the stream's default policy would deliver everything the stream holds.
+func TestServer_BroadcastStartsAtSubscribe(t *testing.T) {
+	env := jetStream(t)
+	b := env.bus(t)
+	env.publish(t, b, env.typ("widget.made"), "old")
+	got := make(chan string, 16)
+	broadcastNATS(t, b, collect(got), env.typ("*"))
+	env.publish(t, b, env.typ("widget.made"), "new")
+	expectIDs(t, got, "new")
+	expectNothing(t, got, 100*time.Millisecond)
+}
+
+// No consumer outlives a Broadcast subscription: Cancel deletes its own, and
+// the server deletes the one of a replica that went away without cancelling.
+func TestServer_BroadcastLeavesNoConsumer(t *testing.T) {
+	env := jetStream(t)
+	cancel := broadcastNATS(t, env.bus(t), func(context.Context, events.Event) error { return nil }, env.typ("*"))
+	var infos []*natsclient.ConsumerInfo
+	for info := range env.js.Consumers(env.stream) {
+		infos = append(infos, info)
+	}
+	if len(infos) != 1 {
+		t.Fatalf("%d consumers while subscribed, want 1", len(infos))
+	}
+	// An ordered consumer: nothing to acknowledge, so nothing is redelivered
+	// to it, and it starts at the next message.
+	if cfg := infos[0].Config; cfg.Durable != "" || cfg.AckPolicy != natsclient.AckNonePolicy ||
+		cfg.DeliverPolicy != natsclient.DeliverNewPolicy {
+		t.Errorf("consumer config durable=%q ack=%v deliver=%v, want an unnamed, unacknowledged one from new messages",
+			cfg.Durable, cfg.AckPolicy, cfg.DeliverPolicy)
+	}
+	cancel()
+	if n := env.consumerCount(t); n != 0 {
+		t.Errorf("%d consumers after Cancel, want 0", n)
+	}
+
+	nc := connectNATS(t, env.url)
+	b, err := New(nc, env.stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broadcastNATS(t, b, func(context.Context, events.Event) error { return nil }, env.typ("*"))
+	nc.Close()
+	deadline := time.Now().Add(15 * time.Second)
+	for env.consumerCount(t) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the consumer of a closed connection is still on the server")
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// addStream makes a stream holding subjects, deleted after the test, and
+// returns its name.
+func (e *jsEnv) addStream(t *testing.T, subjects ...string) string {
+	t.Helper()
+	var id [4]byte
+	_, _ = rand.Read(id[:])
+	name := "MFX_" + hex.EncodeToString(id[:])
+	if _, err := e.js.AddStream(&natsclient.StreamConfig{Name: name, Subjects: subjects}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.js.DeleteStream(name) })
+	return name
+}
+
+// Every stream on the server holds ">", the subject of the pattern "*", so
+// any second stream, here another application's, made the lookup by subject
+// refuse a "*" subscription, which realtime.Hub always makes. The Bus's own
+// stream is consumed then.
+func TestServer_EverySubjectOnAServerWithOtherStreams(t *testing.T) {
+	env := jetStream(t)
+	env.addStream(t, "other"+env.prefix+".>")
+	b := env.bus(t)
+	got, gotB := make(chan string, 16), make(chan string, 16)
+	subscribeNATS(t, b, "", collect(got), "*")
+	broadcastNATS(t, b, collect(gotB), "*")
+	env.publish(t, b, env.typ("widget.made"), "e1")
+	expectIDs(t, got, "e1")
+	expectIDs(t, gotB, "e1")
+	if _, err := env.consumer(t, "default", "*"); err != nil {
+		t.Errorf("the durable is not on the Bus's stream: %v", err)
+	}
+}
+
+// When several streams hold a subject, the Bus's own stream is the one
+// consumed, and nothing from the others reaches the subscription.
+func TestServer_SubjectHeldBySeveralStreamsUsesTheBusStream(t *testing.T) {
+	env := jetStream(t)
+	base := env.prefix + "x"
+	env.addStream(t, base+".a.>")
+	mine := env.addStream(t, base+".b.>")
+	b, err := New(connectNATS(t, env.url), mine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, gotB := make(chan string, 16), make(chan string, 16)
+	subscribeNATS(t, b, "", collect(got), base+".*")
+	broadcastNATS(t, b, collect(gotB), base+".*")
+	env.publish(t, b, base+".a.made", "theirs")
+	env.publish(t, b, base+".b.made", "mine")
+	expectIDs(t, got, "mine")
+	expectIDs(t, gotB, "mine")
+	expectNothing(t, got, 100*time.Millisecond)
+	expectNothing(t, gotB, 100*time.Millisecond)
+}
+
+// When several streams hold a subject and the Bus's stream is not one of
+// them, there is no stream to choose, and the error names those that hold it.
+// Only they count: listing every stream on the server would find the Bus's
+// own, and bind a consumer there that receives nothing.
+func TestServer_SubjectHeldBySeveralOtherStreamsIsRefused(t *testing.T) {
+	env := jetStream(t)
+	base := env.prefix + "x"
+	holding := []string{env.addStream(t, base+".a.>"), env.addStream(t, base+".b.>")}
+	slices.Sort(holding)
+	b := env.bus(t)
+	for _, broadcast := range []bool{false, true} {
+		cancel, err := b.Subscribe(context.Background(), events.Subscription{
+			Patterns: []string{base + ".*"}, Broadcast: broadcast, Handler: noopHandler,
+		})
+		if err == nil {
+			cancel()
+			t.Fatalf("broadcast=%v: Subscribe succeeded on the Bus's stream, which does not hold the subject", broadcast)
+		}
+		want := "streams " + strings.Join(holding, ", ") + " all hold"
+		if !errors.Is(err, natsclient.ErrNoMatchingStream) || !strings.Contains(err.Error(), want) {
+			t.Errorf("broadcast=%v: error %q, want ErrNoMatchingStream naming %v", broadcast, err, holding)
+		}
+	}
+}
+
+// A subject that one stream holds is consumed from it whatever stream the Bus
+// was created for, as before: New's argument went unused until several
+// streams could hold a subject, so a wrong name in it must keep working.
+func TestServer_SubjectHeldByOneStreamIgnoresTheBusStream(t *testing.T) {
+	env := jetStream(t)
+	b, err := New(connectNATS(t, env.url), "MFX_NO_SUCH_STREAM")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, gotB := make(chan string, 16), make(chan string, 16)
+	subscribeNATS(t, b, "", collect(got), env.typ("*"))
+	broadcastNATS(t, b, collect(gotB), env.typ("*"))
+	env.publish(t, b, env.typ("widget.made"), "e1")
+	expectIDs(t, got, "e1")
+	expectIDs(t, gotB, "e1")
 }

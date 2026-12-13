@@ -39,6 +39,24 @@ func subscribe(t *testing.T, b *Bus, group string, patterns ...string) events.Ca
 	return cancel
 }
 
+// Every reader here is a consumer-group member, so a Broadcast subscription
+// would share its events like any other. It is refused instead.
+func TestSubscribe_RefusesBroadcast(t *testing.T) {
+	b, f := fakeBus(t)
+	_, err := b.Subscribe(context.Background(), events.Subscription{
+		Patterns: []string{"invoice.created"}, Broadcast: true, Handler: nopHandler,
+	})
+	if err == nil {
+		t.Fatal("a Broadcast subscription was accepted")
+	}
+	if !strings.Contains(err.Error(), "Broadcast") {
+		t.Errorf("error %q does not name Broadcast", err)
+	}
+	if got := f.topics(); len(got) != 0 {
+		t.Errorf("the refused subscription started readers on %v", got)
+	}
+}
+
 func TestSubscribe_RefusesWildcardPatterns(t *testing.T) {
 	for _, patterns := range [][]string{
 		{"*"},

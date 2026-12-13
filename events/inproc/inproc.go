@@ -244,7 +244,8 @@ func (b *Bus) PublishBatch(ctx context.Context, es []events.Event) error {
 }
 
 // Subscribe registers sub and returns a Cancel function to remove it.
-// The returned Cancel is safe to call more than once.
+// The returned Cancel is safe to call more than once. Every subscription
+// receives every matching event, so Group and Broadcast make no difference.
 func (b *Bus) Subscribe(_ context.Context, sub events.Subscription) (events.Cancel, error) {
 	if sub.Concurrency <= 0 {
 		sub.Concurrency = 1

@@ -13,7 +13,10 @@ package rabbitmq
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,8 +75,13 @@ type fakeChannel struct {
 	prefetch   int
 	exchanges  []string
 	queues     []string
+	temporary  []string // queues declared by QueueDeclareTemporary
 	binds      []string
+	bound      []string // the queue each bind named
 	bindsOn    []string // the exchange each bind named
+	calls      []string // declares, binds, qos and consume, in order
+	failBind   string   // a binding key whose bind fails
+	closed     bool
 	dropOnce   sync.Once
 }
 
@@ -96,14 +104,32 @@ func (f *fakeChannel) QueueDeclare(queue string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.queues = append(f.queues, queue)
+	f.calls = append(f.calls, "declare")
 	return nil
 }
 
-func (f *fakeChannel) QueueBind(_, bindingKey, exchange string) error {
+// temporaryQueues numbers the queues fakes declare, as the broker names them.
+var temporaryQueues atomic.Int64
+
+func (f *fakeChannel) QueueDeclareTemporary() (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	name := fmt.Sprintf("amq.gen-%d", temporaryQueues.Add(1))
+	f.temporary = append(f.temporary, name)
+	f.calls = append(f.calls, "temporary")
+	return name, nil
+}
+
+func (f *fakeChannel) QueueBind(queue, bindingKey, exchange string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.binds = append(f.binds, bindingKey)
+	f.bound = append(f.bound, queue)
 	f.bindsOn = append(f.bindsOn, exchange)
+	f.calls = append(f.calls, "bind "+bindingKey)
+	if bindingKey == f.failBind {
+		return errors.New("NOT_FOUND - no exchange")
+	}
 	return nil
 }
 
@@ -111,12 +137,25 @@ func (f *fakeChannel) Qos(prefetch int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.prefetch = prefetch
+	f.calls = append(f.calls, "qos")
 	return nil
 }
 
-func (f *fakeChannel) Consume(string) (<-chan amqp.Delivery, error) { return f.deliveries, nil }
-func (f *fakeChannel) NotifyClose() <-chan *amqp.Error              { return f.closes }
-func (f *fakeChannel) Close() error                                 { return nil }
+func (f *fakeChannel) Consume(string) (<-chan amqp.Delivery, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "consume")
+	return f.deliveries, nil
+}
+
+func (f *fakeChannel) NotifyClose() <-chan *amqp.Error { return f.closes }
+
+func (f *fakeChannel) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+	return nil
+}
 
 // drop closes the delivery channel, as the broker or a closing connection
 // does. Safe to call more than once.

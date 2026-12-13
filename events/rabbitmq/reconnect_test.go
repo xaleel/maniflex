@@ -39,6 +39,9 @@ type fakeBroker struct {
 	dialClosed int
 	// dialErrs fail the next dials in turn, while it has entries.
 	dialErrs []error
+	// failBind is given to every channel opened, as the binding key whose
+	// bind fails.
+	failBind string
 }
 
 func (b *fakeBroker) open(conn connection) (consumerChannel, error) {
@@ -56,6 +59,7 @@ func (b *fakeBroker) open(conn connection) (consumerChannel, error) {
 		return nil, errConnClosed
 	}
 	ch := newFakeChannel()
+	ch.failBind = b.failBind
 	b.channels = append(b.channels, ch)
 	if fc != nil {
 		fc.add(ch)

@@ -359,3 +359,175 @@ func TestServer_UndecodableMessageIsLogged(t *testing.T) {
 		t.Errorf("WARNs %+v, want one naming message raw-1", w)
 	}
 }
+
+// broadcaster starts a Broadcast subscription on b and returns the IDs it
+// handles, and the names of the queues it declares, one per session.
+func broadcaster(t *testing.T, b *Bus) (got <-chan string, queues <-chan string, cancel events.Cancel) {
+	t.Helper()
+	names := make(chan string, 8)
+	b.newConsumer = func(conn connection) (consumerChannel, error) {
+		ch, err := channelOn(conn)
+		if err != nil {
+			return nil, err
+		}
+		return namingChannel{amqpConsumerChannel{ch: ch}, names}, nil
+	}
+	ids := make(chan string, 64)
+	cancel, err := b.Subscribe(context.Background(), events.Subscription{
+		Patterns:  []string{"widget.*"},
+		Broadcast: true,
+		Handler: func(_ context.Context, e events.Event) error {
+			select {
+			case ids <- e.ID:
+			default: // a test that stopped reading must not wedge Cancel
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	t.Cleanup(cancel)
+	return ids, names, cancel
+}
+
+// namingChannel reports the name of each temporary queue it declares.
+type namingChannel struct {
+	amqpConsumerChannel
+	names chan<- string
+}
+
+func (n namingChannel) QueueDeclareTemporary() (string, error) {
+	name, err := n.amqpConsumerChannel.QueueDeclareTemporary()
+	if err == nil {
+		select {
+		case n.names <- name:
+		default: // a test that stopped reading must not wedge the subscription
+		}
+	}
+	return name, err
+}
+
+func nextQueue(t *testing.T, queues <-chan string) string {
+	t.Helper()
+	select {
+	case q := <-queues:
+		return q
+	case <-time.After(5 * time.Second):
+		t.Fatal("no queue was declared")
+		return ""
+	}
+}
+
+// queueGone reports whether the broker has deleted queue. Another
+// connection's exclusive queue answers a passive declare with 405, so only a
+// 404 means it is gone.
+func queueGone(t *testing.T, url, queue string) bool {
+	t.Helper()
+	conn, err := amqp.Dial(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ch.QueueDeclarePassive(queue, false, true, true, false, nil)
+	var amqpErr *amqp.Error
+	return errors.As(err, &amqpErr) && amqpErr.Code == amqp.NotFound
+}
+
+// The realtime hub's case: each replica's Broadcast subscription receives
+// every event, beside the app's own subscription in the default group. Group
+// subscriptions would have split the events between the replicas, and the
+// app's would have been refused.
+func TestServer_BroadcastReachesEveryReplica(t *testing.T) {
+	a, _ := dialerBus(t, Options{})
+	b, _ := dialerBus(t, Options{Prefix: a.opts.Prefix})
+	gotA, _, _ := broadcaster(t, a)
+	gotB, _, _ := broadcaster(t, b)
+	app := collector(t, a, "default")
+
+	ids := []string{"e0", "e1", "e2", "e3", "e4", "e5"}
+	for _, id := range ids {
+		publishSoon(t, a, id)
+	}
+	for name, got := range map[string]<-chan string{"replica a": gotA, "replica b": gotB, "the app": app} {
+		for _, id := range ids {
+			select {
+			case g := <-got:
+				if g != id {
+					t.Fatalf("%s received %s, want %s", name, g, id)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s did not receive %s", name, id)
+			}
+		}
+	}
+}
+
+// A Broadcast subscription's queue goes with it: a drop deletes it, after which
+// the subscription declares a new one and resumes, and Cancel deletes that.
+func TestServer_BroadcastLeavesNoQueue(t *testing.T) {
+	url := rabbitURL(t)
+	b, d := dialerBus(t, Options{})
+	got, queues, cancel := broadcaster(t, b)
+	first := nextQueue(t, queues)
+	publishSoon(t, b, "before")
+	expectID(t, got, "before")
+
+	d.drop(t)
+	second := nextQueue(t, queues)
+	if second == first {
+		t.Fatalf("the rebuilt subscription reused queue %s", first)
+	}
+	if !queueGone(t, url, first) {
+		t.Errorf("queue %s outlived the connection that declared it", first)
+	}
+	publishSoon(t, b, "after")
+	expectID(t, got, "after")
+
+	cancel()
+	waitFor(t, "Cancel to delete the queue", func() bool { return queueGone(t, url, second) })
+}
+
+// failingBindChannel binds one key to an exchange that does not exist, which
+// the broker answers by closing the channel, as it does any failed bind.
+type failingBindChannel struct {
+	namingChannel
+	key string
+}
+
+func (f failingBindChannel) QueueBind(queue, bindingKey, exchange string) error {
+	if bindingKey == f.key {
+		exchange = "maniflex.no-such-exchange"
+	}
+	return f.namingChannel.QueueBind(queue, bindingKey, exchange)
+}
+
+// A Broadcast subscription whose bind fails leaves no queue on the broker.
+// RabbitMQ deletes the queue only once it has had a consumer, so bound before
+// Consume it stayed, bound to the patterns bound so far and collecting their
+// events, until the connection closed.
+func TestServer_BroadcastWhoseBindFailsLeavesNoQueue(t *testing.T) {
+	url := rabbitURL(t)
+	b, _ := dialerBus(t, Options{})
+	names := make(chan string, 8)
+	b.newConsumer = func(conn connection) (consumerChannel, error) {
+		ch, err := channelOn(conn)
+		if err != nil {
+			return nil, err
+		}
+		return failingBindChannel{namingChannel{amqpConsumerChannel{ch: ch}, names}, "order.placed"}, nil
+	}
+	cancel, err := b.Subscribe(context.Background(), events.Subscription{
+		Patterns: []string{"widget.*", "order.placed"}, Broadcast: true, Handler: noop,
+	})
+	if err == nil {
+		cancel()
+		t.Fatal("Subscribe succeeded although a bind failed")
+	}
+	queue := nextQueue(t, names)
+	waitFor(t, "the failed subscription's queue to be deleted", func() bool { return queueGone(t, url, queue) })
+}

@@ -167,8 +167,10 @@ versioned `PathPrefix` per API generation.
 
 ## Minimum versions
 
-**Go: 1.25.12.** Every module declares it, and CI builds each release against
-both that exact version and current stable. The minimum may be raised in a minor
+**Go: 1.25.12**, except `pkg/otel`, which needs **1.26.5** because the
+OpenTelemetry release that fixes GO-2026-6975 needs Go 1.26. Every other module
+declares 1.25.12, and CI builds each release against both that exact version and
+current stable; `pkg/otel` is built against stable. The minimum may be raised in a minor
 release — this is the convention across the Go ecosystem, including the standard
 library's own support window — but never in a patch release.
 

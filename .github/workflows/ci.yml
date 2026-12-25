@@ -34,6 +34,9 @@ jobs:
           go-version: ${{ matrix.go-version }}
           cache-dependency-path: |
             **/go.sum
+      - name: Drop the modules that need a newer Go
+        if: matrix.go-version == '1.25.12'
+        run: bash scripts/workspace-min-go.sh
       - name: Build and test every go.work module
         run: bash scripts/test-all.sh sqlite
 
@@ -47,7 +50,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v6
         with:
-          go-version-file: go.mod
+          go-version-file: go.work
           cache-dependency-path: |
             **/go.sum
       - name: Install pinned Staticcheck
@@ -137,6 +140,9 @@ jobs:
           go-version: "1.25.12"
           cache-dependency-path: |
             **/go.sum
+      - name: Drop the modules that need a newer Go
+        shell: bash
+        run: bash scripts/workspace-min-go.sh
       - name: Build runnable examples
         working-directory: examples
         run: go build ./...

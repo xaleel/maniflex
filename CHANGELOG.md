@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Security (behaviour change):** `pkg/otel` requires OpenTelemetry v1.47.0, fixing excessive memory allocation when parsing the `baggage` request header (GO-2026-6975). `Instrument` parses it by default on every request, before auth. **Migrate:** `pkg/otel` now needs Go 1.26.5; every other module stays on 1.25.12.
+
 ## v0.18.0 (2026-12-25)
 
 - **Security:** `events/kafka` requires `klauspost/compress` v1.20.2, fixing a panic on malformed compressed data (GO-2026-6865).

@@ -13,6 +13,10 @@ import (
 const minimumSecureGoVersion = "1.25.12"
 
 var goVersionDirective = regexp.MustCompile(`(?m)^go[ \t]+([0-9]+\.[0-9]+(?:\.[0-9]+)?)[ \t]*$`)
+
+// Direct requirements only: tests/go.mod gets an older one through testcontainers
+// and never calls the vulnerable parser.
+var otelRequirement = regexp.MustCompile(`(?m)^[ \t]*go\.opentelemetry\.io/otel[ \t]+v([0-9]+\.[0-9]+\.[0-9]+)[ \t]*$`)
 var chiRequirement = regexp.MustCompile(`(?m)^[ \t]*github\.com/go-chi/chi/v5[ \t]+v([0-9]+\.[0-9]+\.[0-9]+)`)
 
 func TestWorkspaceRequiresSecureDependencyVersions(t *testing.T) {
@@ -56,6 +60,12 @@ func TestWorkspaceRequiresSecureDependencyVersions(t *testing.T) {
 				version := string(match[1])
 				if compareGoVersions(version, "5.3.0") < 0 {
 					t.Errorf("%s requires chi v%s; minimum secure version is v5.3.0", path, version)
+				}
+			}
+			if match := otelRequirement.FindSubmatch(data); match != nil {
+				version := string(match[1])
+				if compareGoVersions(version, "1.47.0") < 0 {
+					t.Errorf("%s requires OpenTelemetry v%s; minimum secure version is v1.47.0", path, version)
 				}
 			}
 		})

@@ -109,7 +109,7 @@ modules are held back — is documented in
 
 ## Requirements
 
-Go 1.25.12 or newer.
+Go 1.25.12 or newer; `pkg/otel` needs Go 1.26.5.
 
 ## License
 

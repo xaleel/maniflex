@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.18.0 (2026-12-25)
 
+- **Security:** `events/kafka` requires `klauspost/compress` v1.20.2, fixing a panic on malformed compressed data (GO-2026-6865).
 - **Bugfix:** fixed `events.Dedupe` keeping its claim when the handler panics: the retry was dropped as a duplicate and the event acknowledged, never processed or dead-lettered.
 - **Bugfix (behaviour change):** `events.Webhook` no longer acks a 4xx as delivered. `408`/`429` are retried, honouring `Retry-After`; other non-2xx answers return an error wrapping the new `events.ErrPermanent`, which makes `DeliverWithRetry` skip the remaining retries and dead-letter at once. **Migrate:** set `Subscription.DLQ` to keep failed deliveries.
 - **Security (behaviour change):** `events.Webhook` refuses cross-origin redirects, which re-sent the signed body and `Headers` (API keys) to the target, and spaces its retries. Adds `WebhookConfig.HTTPClient` and an opt-in `TimestampHeader` that signs `"<ts>.<body>"` as `integration.WebhookReceiver` verifies. **Migrate:** point `URL` at the final endpoint if the receiver redirects off-origin.

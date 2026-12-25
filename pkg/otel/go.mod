@@ -2,7 +2,7 @@ module github.com/xaleel/maniflex/pkg/otel
 
 go 1.26.5
 
-require github.com/xaleel/maniflex v0.18.0
+require github.com/xaleel/maniflex v0.19.0
 
 require (
 	go.opentelemetry.io/otel v1.47.0

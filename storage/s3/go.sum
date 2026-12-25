@@ -72,3 +72,5 @@ github.com/xaleel/maniflex v0.16.0 h1:YFCXV7YDOm+FyExYDT8jQxZDTkjvhiKVAOORxX7cN0
 github.com/xaleel/maniflex v0.16.0/go.mod h1:jXddnFYN59dsOgxrJDDb6S1mwISy56RA7ogP5H5Ihh4=
 github.com/xaleel/maniflex v0.17.0 h1:1KgNdMJtoqwpfP/Ic5v80Hjtw/VrFoApfQoC2E3fMzg=
 github.com/xaleel/maniflex v0.17.0/go.mod h1:jXddnFYN59dsOgxrJDDb6S1mwISy56RA7ogP5H5Ihh4=
+github.com/xaleel/maniflex v0.18.0 h1:nvMdsRwnM9FuqTuIQ18/7I09tvdlNdrqHO6/K8X83nY=
+github.com/xaleel/maniflex v0.18.0/go.mod h1:jXddnFYN59dsOgxrJDDb6S1mwISy56RA7ogP5H5Ihh4=

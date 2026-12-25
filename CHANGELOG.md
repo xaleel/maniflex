@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.19.0 (2026-12-25)
 
 - **Security (behaviour change):** `pkg/otel` requires OpenTelemetry v1.47.0, fixing excessive memory allocation when parsing the `baggage` request header (GO-2026-6975). `Instrument` parses it by default on every request, before auth. **Migrate:** `pkg/otel` now needs Go 1.26.5; every other module stays on 1.25.12.
 

@@ -78,6 +78,8 @@ github.com/xaleel/maniflex/db/sqlite v0.17.0 h1:XYcTcqU93nHxsQSWyaQuHmwshmLyI5wN
 github.com/xaleel/maniflex/db/sqlite v0.17.0/go.mod h1:Wb0jaEr10+nzvtfAhCUiIbhxKhU7g6yXpg4363M1ioY=
 github.com/xaleel/maniflex/db/sqlite v0.18.0 h1:XpGQn6VTe74y1yheIUn5sNP/puvNSGKTjMlP3/GnKvY=
 github.com/xaleel/maniflex/db/sqlite v0.18.0/go.mod h1:iBlUrmSmtuqlI1ZlODnKqwH6rB6IE9idnIECEw8NSCQ=
+github.com/xaleel/maniflex/db/sqlite v0.19.0 h1:BtS4Qykpf80eqsjRf3IHXquz3w9KyTCLCbzREtDa5mo=
+github.com/xaleel/maniflex/db/sqlite v0.19.0/go.mod h1:bYkjQZX3JCpv1M/0eT0gAGmsV9/WCxjcCfbB/ztMj3s=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=
 go.uber.org/goleak v1.3.0/go.mod h1:CoHD4mav9JJNrW/WLlf7HGZPjdw8EucARQHekz1X6bE=
 go.yaml.in/yaml/v2 v2.4.4 h1:tuyd0P+2Ont/d6e2rl3be67goVK4R6deVxCUX5vyPaQ=

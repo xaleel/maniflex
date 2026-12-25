@@ -74,6 +74,8 @@ github.com/xaleel/maniflex/db/postgres v0.16.0 h1:OkYPOt1r6MpHWLjsbLPUvjpbXRdrh5
 github.com/xaleel/maniflex/db/postgres v0.16.0/go.mod h1:knEq0Ox3voaFQtARS8+/phYBX2fYogR5rUq+689S2iA=
 github.com/xaleel/maniflex/db/postgres v0.17.0 h1:lH+c66z4m6UV5/dpNhbe/eJ4QJqAR4sY7sS6aiTVqbg=
 github.com/xaleel/maniflex/db/postgres v0.17.0/go.mod h1:OlkDlQAhDwhNvUa4HnrFhSLoHIe/Vk8WPdNHoRGALFM=
+github.com/xaleel/maniflex/db/postgres v0.18.0 h1:bATddnfWIQg4QRQXOfpc8MVqcCNFUVyxzFe4JO626nU=
+github.com/xaleel/maniflex/db/postgres v0.18.0/go.mod h1:EfeuDQ/Jy3Z3E3cKHbjU9eEQPCxoteKO5nzNzhlwJTs=
 github.com/xaleel/maniflex/db/sqlite v0.4.0 h1:VYHm/9ZTvrPAvh55uoYysRXBC5k558Xxv39bSibBDhc=
 github.com/xaleel/maniflex/db/sqlite v0.4.0/go.mod h1:KprI8+aPcoqCOkqtqhLQFYVCtlMzezZJCHIl/MOEjLM=
 github.com/xaleel/maniflex/db/sqlite v0.7.0 h1:+ZyMba6fH1miouRGrGyQ2Sook7I2Jq7eT++6UTDSMJU=
@@ -98,6 +100,8 @@ github.com/xaleel/maniflex/db/sqlite v0.16.0 h1:sSpv37DSZbElBq7cP6Pk6c9gX4sUnt0M
 github.com/xaleel/maniflex/db/sqlite v0.16.0/go.mod h1:GXebOk1+ri2GIMayuGiBvQ7vB1rHRZogtZffXZsoLFY=
 github.com/xaleel/maniflex/db/sqlite v0.17.0 h1:XYcTcqU93nHxsQSWyaQuHmwshmLyI5wNx5DDvlly83I=
 github.com/xaleel/maniflex/db/sqlite v0.17.0/go.mod h1:Wb0jaEr10+nzvtfAhCUiIbhxKhU7g6yXpg4363M1ioY=
+github.com/xaleel/maniflex/db/sqlite v0.18.0 h1:XpGQn6VTe74y1yheIUn5sNP/puvNSGKTjMlP3/GnKvY=
+github.com/xaleel/maniflex/db/sqlite v0.18.0/go.mod h1:iBlUrmSmtuqlI1ZlODnKqwH6rB6IE9idnIECEw8NSCQ=
 golang.org/x/mod v0.33.0 h1:tHFzIWbBifEmbwtGz65eaWyGiGZatSrT9prnU8DbVL8=
 golang.org/x/mod v0.33.0/go.mod h1:swjeQEj+6r7fODbD2cqrnje9PnziFuw4bmLbBZFrQ5w=
 golang.org/x/sync v0.20.0 h1:e0PTpb7pjO8GAtTs2dQ6jYa5BWYlMuX047Dco/pItO4=

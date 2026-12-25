@@ -4,8 +4,8 @@ go 1.25.12
 
 require (
 	github.com/xaleel/maniflex v0.18.0
-	github.com/xaleel/maniflex/db/postgres v0.17.0
-	github.com/xaleel/maniflex/db/sqlite v0.17.0
+	github.com/xaleel/maniflex/db/postgres v0.18.0
+	github.com/xaleel/maniflex/db/sqlite v0.18.0
 )
 
 require (

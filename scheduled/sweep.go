@@ -25,6 +25,12 @@ type hookCall struct {
 	field, to string
 }
 
+// todo is one action due on one row.
+type todo struct {
+	id   string
+	spec maniflex.ScheduledSpec
+}
+
 // modelResult is the outcome of one sweepModel call.
 type modelResult struct {
 	deleted   int
@@ -32,11 +38,14 @@ type modelResult struct {
 	skipped   int  // rows an action could no longer touch (0 rows) — idempotent no-ops
 	truncated bool // a spec's due set exceeded BatchSize; only BatchSize drained this tick
 	hooks     []hookCall
+	rowErrors []error // rows that failed on their own, after the batch did
 }
 
 // sweepModel sweeps one model: it claims due rows for every scheduled spec via
 // the adapter's filtered read path, then applies each action inside a single
-// transaction so the tick is atomic per model.
+// transaction so the tick is atomic per model. If that fails, each action is
+// applied in a transaction of its own instead, so a row that cannot be changed
+// does not hold back the others.
 //
 // Reads happen before the transaction opens (a committed snapshot); writes all
 // happen inside it. Every write is idempotent — safe to re-run and to run on
@@ -59,10 +68,6 @@ func (r *Runner) sweepModel(ctx context.Context, meta *maniflex.ModelMeta, now t
 	}()
 
 	// ── Phase 1: collect due rows (reads, no tx) ──────────────────────────────
-	type todo struct {
-		id   string
-		spec maniflex.ScheduledSpec
-	}
 	var work []todo
 	truncated := false
 
@@ -94,13 +99,34 @@ func (r *Runner) sweepModel(ctx context.Context, meta *maniflex.ModelMeta, now t
 	}
 
 	// ── Phase 2: apply every action in one transaction ────────────────────────
+	res, err = r.applyBatch(ctx, meta, work, now)
+	if err != nil && len(work) > 1 && ctx.Err() == nil {
+		// One bad row undid the batch, and would again on every later tick, since
+		// the same rows stay due. On its own it holds back nothing but itself
+		// (audit JOB-10).
+		r.cfg.Logger.Warn("scheduled: batch failed, applying its rows one at a time",
+			slog.String("model", meta.Name),
+			slog.String("error", err.Error()),
+		)
+		res, err = r.applyRowByRow(ctx, meta, work, now)
+	}
+	if err != nil {
+		return modelResult{}, err
+	}
+	res.truncated = truncated
+	return res, nil
+}
+
+// applyBatch performs work in one transaction, so that it takes effect as a whole
+// or, on an error, not at all.
+func (r *Runner) applyBatch(ctx context.Context, meta *maniflex.ModelMeta, work []todo, now time.Time) (modelResult, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return modelResult{}, fmt.Errorf("scheduled: model %s begin tx: %w", meta.Name, err)
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op after a successful Commit
 
-	res = modelResult{truncated: truncated}
+	var res modelResult
 	for _, w := range work {
 		err := r.applyAction(ctx, tx, meta, w.id, w.spec, now, &res)
 		if errors.Is(err, maniflex.ErrNotFound) {
@@ -115,12 +141,41 @@ func (r *Runner) sweepModel(ctx context.Context, meta *maniflex.ModelMeta, now t
 			continue
 		}
 		if err != nil {
-			return modelResult{}, fmt.Errorf("scheduled: model %s apply: %w", meta.Name, err)
+			return modelResult{}, fmt.Errorf("scheduled: model %s apply to row %s: %w", meta.Name, w.id, err)
 		}
 	}
-
 	if err := tx.Commit(); err != nil {
 		return modelResult{}, fmt.Errorf("scheduled: model %s commit: %w", meta.Name, err)
+	}
+	return res, nil
+}
+
+// maxRowErrors is how many failed rows of a model are reported one by one.
+const maxRowErrors = 10
+
+// applyRowByRow performs work with a transaction for each item, collecting the
+// failures in the result. It gives up only if ctx ends.
+func (r *Runner) applyRowByRow(ctx context.Context, meta *maniflex.ModelMeta, work []todo, now time.Time) (modelResult, error) {
+	var res modelResult
+	failed := 0
+	for _, w := range work {
+		one, err := r.applyBatch(ctx, meta, []todo{w}, now)
+		if err != nil {
+			if failed++; failed <= maxRowErrors {
+				res.rowErrors = append(res.rowErrors, err)
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		res.deleted += one.deleted
+		res.updated += one.updated
+		res.skipped += one.skipped
+		res.hooks = append(res.hooks, one.hooks...)
+	}
+	if more := failed - maxRowErrors; more > 0 {
+		res.rowErrors = append(res.rowErrors, fmt.Errorf("scheduled: model %s: %d more rows failed", meta.Name, more))
 	}
 	return res, nil
 }

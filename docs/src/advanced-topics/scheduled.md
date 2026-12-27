@@ -154,9 +154,12 @@ continues. Without this, a same-row `hard-delete` + `set-field` would
 delete the row, fail the follow-up update, roll the whole batch back, and
 re-read the identical rows next tick — starving the model forever.
 
-The per-model transaction means a single genuinely bad row aborts only
-that model's batch, not the whole sweep. Errors are appended to the
-tick's `Report.Errors` and logged. A panic inside a model's sweep (from
+If an action fails — a `hard-delete` of a row other rows refer to, say —
+the model's transaction rolls back, and its rows are applied again one at a
+time, each in a transaction of its own. Only the bad row is then left out,
+and it is tried again on the next tick. `Report.Errors` names each failed
+row, up to ten per model, and the errors are logged. An error reading the
+due rows skips that model for the tick, not the whole sweep. A panic inside a model's sweep (from
 an adapter, `MapToRecord`, or a transaction op) is contained the same
 way: it is recovered into a `Report.Errors` entry, the transaction rolls
 back, and the remaining models are still swept.

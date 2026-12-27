@@ -71,7 +71,7 @@ type Report struct {
 	Skipped   int  // rows whose action matched 0 rows (already gone) — skipped, not errored
 	Truncated bool // a spec's due set exceeded BatchSize this tick; a backlog remains, draining over later ticks
 	PerModel  map[string]ModelCount
-	Errors    []error // non-fatal per-model errors; Sweep continues past them
+	Errors    []error // non-fatal errors of a model or a row; Sweep continues past them
 }
 
 // ModelCount is the per-model tally inside a Report.
@@ -250,6 +250,7 @@ func (r *Runner) Sweep(ctx context.Context) (Report, error) {
 			rep.Errors = append(rep.Errors, err)
 			continue
 		}
+		rep.Errors = append(rep.Errors, res.rowErrors...)
 		rep.Deleted += res.deleted
 		rep.Updated += res.updated
 		rep.Skipped += res.skipped

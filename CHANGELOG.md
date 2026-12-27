@@ -14,6 +14,7 @@
 - **Bugfix:** a `DLQType` job whose own handler fails is dropped after its retries, with an ERROR log. It used to be wrapped in a new dead-letter job, endlessly. On `jobs/redis` a dead-letter job also gets its own retries now.
 - **Bugfix:** `jobs/sql.Migrate` takes an advisory lock on Postgres, so replicas booting together no longer fail with a duplicate-key error. It also accepts the driver names `WithDriver` does; `"pgx"` and `"postgresql"` created `TEXT` timestamp columns.
 - **Feature:** opt-in retention for finished jobs, which were kept for ever: `jobssql.WithRetention` and `Queue.Prune`, `jobsmaniflex.MountOptions.Retention` and `Pruner`, and `MaxLen` in the `jobs/redis` options.
+- **Bugfix:** a row whose `scheduled` action fails no longer blocks every other due row of its model, on every tick. After a failed batch the rows are applied one at a time, and `Report.Errors` names those that failed.
 
 ## v0.19.0 (2026-12-25)
 

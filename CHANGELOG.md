@@ -7,6 +7,7 @@
 - **Bugfix (behaviour change):** `jobs/redis` silently deleted every job enqueued with a `Backoff`, and `jobs/sql` ignored the policy. Both now store it. **Migrate:** `Enqueue` on them returns an error for a `Backoff` type other than `jobs.FixedBackoff` and `jobs.ExponentialBackoff`.
 - **Bugfix:** `jobs/redis` moves an entry it cannot decode to `<stream>:dead` and logs it, instead of deleting it.
 - **Bugfix:** `jobs/redis` counts a delivery lost to a crashed worker as an attempt. A job that killed its worker was redelivered every `ReclaimMinIdle` for ever; at `MaxRetry` it now goes to `<stream>:dead`.
+- **Bugfix:** `jobs/redis` puts a retried or requeued job back and acknowledges it in one step. A Redis error between the two lost the job.
 
 ## v0.19.0 (2026-12-25)
 

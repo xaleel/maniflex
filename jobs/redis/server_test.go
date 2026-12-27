@@ -189,3 +189,105 @@ func TestServer_CrashAfterARetryAddsToTheAttemptsAlreadySpent(t *testing.T) {
 		t.Errorf("Attempts = %d after a Nack and a crash, want 3", j.Attempts)
 	}
 }
+
+// ── JOB-4: Nack and Requeue must not lose the job ─────────────────────────────
+
+// giveBack is each way the worker returns a job to the queue.
+var giveBack = map[string]func(*Queue, jobs.Job, time.Duration) error{
+	"Nack": func(q *Queue, j jobs.Job, d time.Duration) error {
+		return q.Nack(context.Background(), j.ID, nil, d)
+	},
+	"Requeue": func(q *Queue, j jobs.Job, d time.Duration) error {
+		return q.Requeue(context.Background(), j, d)
+	},
+}
+
+// When the job cannot be put back, its pending entry is the only copy left and
+// must stay for another worker to reclaim. It used to be acked first.
+func TestServer_FailedReturnKeepsTheJob(t *testing.T) {
+	for name, back := range giveBack {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			q, client := serverQueue(t, Options{})
+			if _, err := q.Enqueue(ctx, jobs.Job{ID: "j", Type: "t"}); err != nil {
+				t.Fatal(err)
+			}
+			j := dequeueOne(t, q)
+			// A key of the wrong type makes Redis refuse the delayed write.
+			if err := client.Set(ctx, q.delayed, "not a sorted set", 0).Err(); err != nil {
+				t.Fatal(err)
+			}
+			if err := back(q, j, time.Hour); err == nil {
+				t.Fatal("no error although the job could not be put back")
+			}
+			if p := client.XPending(ctx, q.stream, q.group).Val(); p.Count != 1 {
+				t.Fatalf("%d entries pending, want 1: the job is gone", p.Count)
+			}
+			time.Sleep(5 * time.Millisecond)
+			w := New(client, Options{Stream: q.stream, ConsumerID: "other", ReclaimMinIdle: time.Millisecond})
+			if got := dequeueOne(t, w); got.ID != "j" {
+				t.Errorf("reclaimed %q, want j", got.ID)
+			}
+		})
+	}
+}
+
+// The other half: once put back there is exactly one copy, not two.
+func TestServer_ReturnedJobExistsOnce(t *testing.T) {
+	for name, back := range giveBack {
+		for _, delay := range []time.Duration{0, time.Hour} {
+			t.Run(fmt.Sprint(name, delay), func(t *testing.T) {
+				ctx := context.Background()
+				q, client := serverQueue(t, Options{})
+				if _, err := q.Enqueue(ctx, jobs.Job{ID: "j", Type: "t"}); err != nil {
+					t.Fatal(err)
+				}
+				if err := back(q, dequeueOne(t, q), delay); err != nil {
+					t.Fatal(err)
+				}
+				if p := client.XPending(ctx, q.stream, q.group).Val(); p.Count != 0 {
+					t.Errorf("%d entries pending, want 0: it would be reclaimed as well", p.Count)
+				}
+				delayed := client.ZCard(ctx, q.delayed).Val()
+				got, err := q.Dequeue(ctx, 10)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantNow, wantDelayed := 1, int64(0)
+				if delay > 0 {
+					wantNow, wantDelayed = 0, 1
+				}
+				if len(got) != wantNow || delayed != wantDelayed {
+					t.Errorf("%d ready and %d delayed, want %d and %d", len(got), delayed, wantNow, wantDelayed)
+				}
+			})
+		}
+	}
+}
+
+// A worker that stalled past the window no longer owns the job. Putting it back
+// then would add a second copy beside the one the new owner is running.
+func TestServer_StaleWorkerDoesNotPutTheJobBack(t *testing.T) {
+	for name, back := range giveBack {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			stale, client := serverQueue(t, Options{ConsumerID: "stale"})
+			if _, err := stale.Enqueue(ctx, jobs.Job{ID: "j", Type: "t"}); err != nil {
+				t.Fatal(err)
+			}
+			j := dequeueOne(t, stale)
+			time.Sleep(5 * time.Millisecond)
+			owner := New(client, Options{Stream: stale.stream, ConsumerID: "owner", ReclaimMinIdle: time.Millisecond})
+			dequeueOne(t, owner)
+			if err := back(stale, j, 0); err == nil {
+				t.Error("no error although another worker owns the job")
+			}
+			if n := client.XLen(ctx, stale.stream).Val(); n != 1 {
+				t.Errorf("stream holds %d entries, want 1: a second copy was added", n)
+			}
+			if p := client.XPending(ctx, stale.stream, stale.group).Val(); p.Consumers["owner"] != 1 {
+				t.Errorf("pending = %v, want the job still held by its owner", p.Consumers)
+			}
+		})
+	}
+}

@@ -34,6 +34,11 @@ type streamOps interface {
 	// Ack marks a message processed, removing it from the pending list.
 	Ack(ctx context.Context, stream, group, id string) error
 
+	// GiveBack stores job to be delivered again and acks id, atomically: on the
+	// stream at once when dueMs is 0, otherwise in the delayed set until then. It
+	// changes nothing and reports false unless id is pending for consumer.
+	GiveBack(ctx context.Context, stream, delayed, group, consumer, id, job string, dueMs int64) (bool, error)
+
 	// DeliveryCounts returns how many times each of the given pending messages
 	// has been delivered. A message no longer pending is absent.
 	DeliveryCounts(ctx context.Context, stream, group string, ids []string) (map[string]int64, error)
@@ -83,6 +88,32 @@ func (r redisStreamOps) AutoClaim(ctx context.Context, stream, group, consumer s
 
 func (r redisStreamOps) Ack(ctx context.Context, stream, group, id string) error {
 	return r.client.XAck(ctx, stream, group, id).Err()
+}
+
+// giveBackScript puts a job back and then acks the message that delivered it.
+// A command that fails stops the script, so the ack is reached only once the job
+// is stored. The XPENDING check makes a repeat harmless (go-redis resends after a
+// lost reply) and leaves alone a job another worker has reclaimed.
+//
+// KEYS[1]=stream, KEYS[2]=delayed ZSET; ARGV[1]=group, ARGV[2]=consumer,
+// ARGV[3]=message id, ARGV[4]=job, ARGV[5]=due (unix ms, 0 = now).
+var giveBackScript = goredis.NewScript(`
+local p = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1)
+if #p == 0 or p[1][2] ~= ARGV[2] then
+  return 0
+end
+if ARGV[5] == '0' then
+  redis.call('XADD', KEYS[1], '*', 'job', ARGV[4])
+else
+  redis.call('ZADD', KEYS[2], ARGV[5], ARGV[4])
+end
+redis.call('XACK', KEYS[1], ARGV[1], ARGV[3])
+return 1
+`)
+
+func (r redisStreamOps) GiveBack(ctx context.Context, stream, delayed, group, consumer, id, job string, dueMs int64) (bool, error) {
+	n, err := giveBackScript.Run(ctx, r.client, []string{stream, delayed}, group, consumer, id, job, dueMs).Int64()
+	return n == 1, err
 }
 
 func (r redisStreamOps) DeliveryCounts(ctx context.Context, stream, group string, ids []string) (map[string]int64, error) {

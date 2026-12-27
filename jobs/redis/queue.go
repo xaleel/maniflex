@@ -190,7 +190,9 @@ func (q *Queue) EnqueueBatch(ctx context.Context, js []jobs.Job) ([]string, erro
 	return ids, nil
 }
 
-func (q *Queue) enqueueAt(ctx context.Context, j jobs.Job, at time.Time) (string, error) {
+// encodeJob fills in the defaults of j and returns its stored form, which
+// decodeJob reads.
+func encodeJob(j *jobs.Job) (string, error) {
 	if j.ID == "" {
 		j.ID = newID()
 	}
@@ -202,16 +204,24 @@ func (q *Queue) enqueueAt(ctx context.Context, j jobs.Job, at time.Time) (string
 		return "", err
 	}
 	j.Backoff = backoff
-	data, err := json.Marshal(j)
+	data, err := json.Marshal(*j)
 	if err != nil {
 		return "", fmt.Errorf("jobs/redis: marshal: %w", err)
+	}
+	return string(data), nil
+}
+
+func (q *Queue) enqueueAt(ctx context.Context, j jobs.Job, at time.Time) (string, error) {
+	data, err := encodeJob(&j)
+	if err != nil {
+		return "", err
 	}
 
 	// Delayed: push to ZSET with Unix-milli score.
 	if !at.IsZero() && at.After(time.Now()) {
 		if err := q.client.ZAdd(ctx, q.delayed, goredis.Z{
 			Score:  float64(at.UnixMilli()),
-			Member: string(data),
+			Member: data,
 		}).Err(); err != nil {
 			return "", fmt.Errorf("jobs/redis: zadd delayed: %w", err)
 		}
@@ -222,7 +232,7 @@ func (q *Queue) enqueueAt(ctx context.Context, j jobs.Job, at time.Time) (string
 	if err := q.client.XAdd(ctx, &goredis.XAddArgs{
 		Stream: q.stream,
 		ID:     "*",
-		Values: map[string]any{"job": string(data)},
+		Values: map[string]any{"job": data},
 	}).Err(); err != nil {
 		return "", fmt.Errorf("jobs/redis: xadd: %w", err)
 	}
@@ -401,43 +411,70 @@ func (q *Queue) Ack(ctx context.Context, id string) error {
 	return q.xack(ctx, id)
 }
 
-// Nack removes the message from the PEL and re-enqueues the job after delay.
+// Nack puts the job back to run again after delay and releases the message that
+// delivered it, in one step.
 func (q *Queue) Nack(ctx context.Context, id string, jobErr error, delay time.Duration) error {
 	q.pendingMu.Lock()
 	e, ok := q.pending[id]
-	delete(q.pending, id)
 	q.pendingMu.Unlock()
 	if !ok {
 		return nil
 	}
-	if err := q.ops.Ack(ctx, q.stream, q.group, e.msgID); err != nil {
-		return fmt.Errorf("jobs/redis: nack xack: %w", err)
+	if err := q.giveBack(ctx, e.msgID, e.job, delay); err != nil {
+		return fmt.Errorf("jobs/redis: nack: %w", err)
 	}
-	_, err := q.EnqueueAt(ctx, e.job, time.Now().Add(delay))
-	return err
+	return nil
+}
+
+// giveBack stores j to run after delay and acks msgID, the message this worker
+// received it in. One script does both and acks last, so a failure leaves the
+// message pending for a later reclaim. Acking first, in a round trip of its own,
+// lost the job when the second one failed (audit JOB-4).
+func (q *Queue) giveBack(ctx context.Context, msgID string, j jobs.Job, delay time.Duration) error {
+	data, err := encodeJob(&j)
+	if err != nil {
+		return err
+	}
+	var due int64
+	if delay > 0 {
+		due = time.Now().Add(delay).UnixMilli()
+	}
+	held, err := q.ops.GiveBack(ctx, q.stream, q.delayed, q.group, q.consumerID, msgID, data, due)
+	if err != nil {
+		return err // still tracked, so the caller can try again
+	}
+	q.pendingMu.Lock()
+	if q.pending[j.ID].msgID == msgID {
+		delete(q.pending, j.ID)
+	}
+	q.pendingMu.Unlock()
+	if !held {
+		return fmt.Errorf("job %s is no longer held by this worker, so it was not put back", j.ID)
+	}
+	return nil
 }
 
 func (q *Queue) Dead(ctx context.Context, id string, jobErr error) error {
 	return q.xack(ctx, id)
 }
 
-// Requeue returns j to the queue without spending a retry attempt: it acks the
-// current stream message and re-enqueues j (with the Worker's header changes)
-// to run again after delay. Unlike Nack it does not carry retry semantics — the
+// Requeue returns j to the queue without spending a retry attempt: it stores j
+// (with the Worker's header changes) to run again after delay and acks the
+// message that delivered it. Unlike Nack it does not carry retry semantics — the
 // Worker uses it for a job of a type this worker cannot handle, so another can
 // (audit JB-4/JB-9). j.Attempts is stored as given; the next Dequeue increments
 // it, so an unhandled round-trip leaves the effective attempt count unchanged.
 func (q *Queue) Requeue(ctx context.Context, j jobs.Job, delay time.Duration) error {
 	q.pendingMu.Lock()
 	e, ok := q.pending[j.ID]
-	delete(q.pending, j.ID)
 	q.pendingMu.Unlock()
+	var err error
 	if ok && e.msgID != "" {
-		if err := q.ops.Ack(ctx, q.stream, q.group, e.msgID); err != nil {
-			return fmt.Errorf("jobs/redis: requeue ack: %w", err)
-		}
+		err = q.giveBack(ctx, e.msgID, j, delay)
+	} else {
+		_, err = q.EnqueueAt(ctx, j, time.Now().Add(delay))
 	}
-	if _, err := q.EnqueueAt(ctx, j, time.Now().Add(delay)); err != nil {
+	if err != nil {
 		return fmt.Errorf("jobs/redis: requeue: %w", err)
 	}
 	return nil

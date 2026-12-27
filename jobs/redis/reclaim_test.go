@@ -49,8 +49,10 @@ type fakeOps struct {
 	readCalls  int
 	renewed    map[string]int // id → times its idle was reset via Claim
 	dead       []map[string]any
-	deadErr    error // when set, AddDead fails with it
-	countErr   error // when set, DeliveryCounts fails with it
+	deadErr    error    // when set, AddDead fails with it
+	giveErr    error    // when set, GiveBack fails with it
+	given      []string // jobs stored by GiveBack
+	countErr   error    // when set, DeliveryCounts fails with it
 }
 
 func newFakeOps() *fakeOps { return &fakeOps{renewed: map[string]int{}} }
@@ -108,6 +110,22 @@ func (f *fakeOps) Ack(_ context.Context, _, _, id string) error {
 		}
 	}
 	return nil
+}
+
+func (f *fakeOps) GiveBack(_ context.Context, _, _, _, _, id, job string, _ int64) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.giveErr != nil {
+		return false, f.giveErr
+	}
+	for _, e := range f.pel {
+		if e.id == id && !e.acked {
+			e.acked = true
+			f.given = append(f.given, job)
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (f *fakeOps) DeliveryCounts(_ context.Context, _, _ string, ids []string) (map[string]int64, error) {
@@ -401,41 +419,33 @@ func TestReclaim_DefaultConsumerIDIsUnique(t *testing.T) {
 	}
 }
 
-// Requeue must ack the current stream message (removing it from the PEL) and
-// drop it from the in-memory pending map before re-enqueuing, so it is not both
-// reclaimable AND re-enqueued. The re-enqueue itself goes through the raw client
-// and needs a Redis server, so here it is expected to fail fast; the ack and the
-// pending-map removal are what this asserts (the recovery-relevant half). The
-// full re-enqueue is read-verified, as with the rest of this no-server suite.
-func TestReclaim_RequeueAcksAndUntracksBeforeReenqueue(t *testing.T) {
+// Requeue releases the stream message and stops tracking the job; when that
+// fails, the job stays tracked so that the call can be repeated.
+func TestReclaim_RequeueUntracksOnlyOnceStored(t *testing.T) {
 	ops := newFakeOps()
 	ops.pel = []*fakeEntry{{id: "1-1", payload: jobPayload(t, "job-a", "email"), idle: time.Minute}}
 	q := queueWith(ops, time.Millisecond)
-	// A client that fails to dial fast, so the re-enqueue errors instead of
-	// panicking on a nil client — no Redis is present.
-	q.client = goredis.NewClient(&goredis.Options{
-		Addr: "127.0.0.1:1", DialTimeout: 20 * time.Millisecond, MaxRetries: -1,
-	})
-	defer q.client.Close()
-
 	ctx := context.Background()
 	got, err := q.Dequeue(ctx, 10)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("dequeue: got %d err %v", len(got), err)
 	}
 
-	// Requeue returns the enqueue error (no server); the ack must have happened
-	// first regardless.
-	_ = q.Requeue(ctx, got[0], time.Second)
-
-	if ops.pendingUnacked() != 0 {
-		t.Error("Requeue did not ack the old stream message; it stays in the PEL and can be reclaimed again")
+	ops.giveErr = errors.New("connection reset")
+	if err := q.Requeue(ctx, got[0], time.Second); err == nil {
+		t.Error("Requeue hid the failure")
 	}
-	q.pendingMu.Lock()
-	_, still := q.pending[got[0].ID]
-	q.pendingMu.Unlock()
-	if still {
-		t.Error("Requeue left the job in the in-memory pending map")
+	if ops.pendingUnacked() != 1 || len(q.pending) != 1 {
+		t.Error("a failed Requeue let go of the job")
+	}
+
+	ops.giveErr = nil
+	if err := q.Requeue(ctx, got[0], time.Second); err != nil {
+		t.Fatalf("second Requeue: %v", err)
+	}
+	if ops.pendingUnacked() != 0 || len(q.pending) != 0 || len(ops.given) != 1 {
+		t.Errorf("after Requeue: %d pending, %d tracked, %d stored; want 0, 0, 1",
+			ops.pendingUnacked(), len(q.pending), len(ops.given))
 	}
 }
 

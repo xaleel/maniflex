@@ -3,7 +3,7 @@ package jobsx_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -76,46 +76,43 @@ func TestJobHandler_RunsSweep_ReturnsReport(t *testing.T) {
 	}
 }
 
+// Sweep reports a failed model or row in Report.Errors and returns nil. Passing
+// that on as success recorded a sweep that had done nothing as succeeded, and it
+// was never retried (audit JOB-15).
 func TestJobHandler_SweepError_ReturnsError(t *testing.T) {
-	// Build a runner whose DB is nil after construction to force a sweep failure.
-	// We do this by using a server with no DB set — New will error. So instead,
-	// build a runner on a valid server, then close the DB to induce an error.
 	server := maniflex.New(maniflex.Config{})
 	server.MustRegister(jobxArticle{})
-	db, _ := sqlite.Open(":memory:", server.Registry())
-	server.SetDB(db)
-	_ = db.AutoMigrate(context.Background(), server.Registry())
-
-	runner, err := scheduled.New(server, scheduled.Config{
-		Interval:  time.Hour,
-		BatchSize: 500,
-		Clock:     func() time.Time { return time.Now() },
-	})
+	db, err := sqlite.Open(":memory:", server.Registry())
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Close DB so the next FindMany fails.
-	db.Close()
-
-	h := jobsx.JobHandler(runner)
-	// Sweep adds per-model errors but doesn't return a top-level error;
-	// a closed DB makes FindMany fail which sweepModel returns as an error
-	// appended to Report.Errors — Sweep itself returns nil. The handler
-	// wraps Report.Errors into reportJSON.Errors, not as a handler error.
-	// Verify it still returns a valid result.
-	result, err := h(context.Background(), jobs.Job{})
+	server.SetDB(db)
+	runner, err := scheduled.New(server, scheduled.Config{Interval: time.Hour, BatchSize: 500})
 	if err != nil {
-		// Only expect an error if Sweep itself fails (very unusual).
-		t.Logf("handler returned error (acceptable): %v", err)
-		return
+		t.Fatal(err)
 	}
-	// If no error, output should still be valid JSON.
-	if result.Output == nil {
-		t.Fatal("expected JSON output even on sweep errors")
+	db.Close() // every read fails from here on
+
+	result, err := jobsx.JobHandler(runner)(context.Background(), jobs.Job{})
+	if err == nil || !strings.Contains(err.Error(), "jobxArticle") {
+		t.Errorf("handler error = %v, want the sweep's, naming the model", err)
+	}
+	// The report is still there for a caller that wraps the handler.
+	if !strings.Contains(string(result.Output), `"errors"`) {
+		t.Errorf("output = %s, want the report", result.Output)
+	}
+}
+
+func TestJobHandler_ReportsSkippedAndTruncated(t *testing.T) {
+	result, err := jobsx.JobHandler(newRunner(t))(context.Background(), jobs.Job{})
+	if err != nil {
+		t.Fatal(err)
 	}
 	var out map[string]any
-	if jsonErr := json.Unmarshal(result.Output, &out); jsonErr != nil {
-		t.Fatalf("invalid JSON output: %v", jsonErr)
+	if err := json.Unmarshal(result.Output, &out); err != nil {
+		t.Fatal(err)
 	}
-	_ = errors.New("checked") // dummy to silence import
+	if out["skipped"] != 0.0 || out["truncated"] != false {
+		t.Errorf("output = %s, want skipped and truncated in it", result.Output)
+	}
 }

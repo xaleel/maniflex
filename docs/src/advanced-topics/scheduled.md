@@ -243,7 +243,12 @@ sched.Start(ctx)
 ```
 
 In this setup the ticker drives the queue, not the runner directly —
-exactly one worker processes any given tick, even with many app replicas.
+exactly one worker processes each sweep job, even with many app replicas.
+The ticker itself runs in its own process, though: started on every replica,
+it enqueues a sweep on each. Start it on one, or pass `cron.WithLocker`.
+
+A sweep with anything in `Report.Errors` fails its job, so it is retried and,
+after `MaxRetry` attempts, dead-lettered. What succeeded stays done.
 
 ## Hooks for events and audit
 

@@ -18,6 +18,7 @@
 - **Bugfix (API change):** `jobs/cron` no longer crashes the process at `Start` when an entry's `Every` is zero or negative. `Scheduler.Add` now returns an error, and `Start` logs and skips the entry.
 - **Bugfix:** `jobs/sql` measures leases by the database's clock on Postgres. A replica whose clock ran ahead took over jobs its peers were still running.
 - **Bugfix:** `jobs/redis` creates its consumer group if it is missing, instead of looking idle for ever, and logs failures to promote delayed jobs or reclaim crashed ones. `jobs/sql` logs a failed reclaim.
+- **Bugfix:** the `job_statuses` row of a job enqueued in a transaction is written in that transaction, so a rollback no longer leaves a row that stays on `enqueued`. On SQLite such an enqueue hung for ever. A status row that cannot be written is logged.
 
 ## v0.19.0 (2026-12-25)
 

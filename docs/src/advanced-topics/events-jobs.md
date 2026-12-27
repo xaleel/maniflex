@@ -894,7 +894,8 @@ server.Pipeline.Service.Register(func(ctx *maniflex.ServerContext, next func() e
 }, maniflex.ForModel("Order"), maniflex.AtPosition(maniflex.After))
 ```
 
-If the transaction rolls back, the job row never appears. If the process crashes
+If the transaction rolls back, the job row never appears, and neither does its
+`job_statuses` row when the queue comes from `jobsmaniflex.Mount`. If the process crashes
 after commit, the job row is durable and the worker will pick it up. This
 eliminates the "DB committed but job lost" race that an in-memory queue cannot
 prevent.

@@ -812,10 +812,21 @@ func (q *Queue) RenewLease(ctx context.Context, id string, d time.Duration) erro
 
 // ── Cancellable ───────────────────────────────────────────────────────────────
 
+// Cancel cancels a job that has not started. Inside a maniflex transaction it is
+// part of that transaction, as Enqueue is: it takes effect at the commit, and
+// until then workers pass over the job. Going around the transaction, it survived
+// a rollback, and on SQLite waited for ever for the write connection the
+// transaction was holding.
 func (q *Queue) Cancel(ctx context.Context, id string) error {
+	var exec sqlExecer = q.db
+	if txFromContext != nil {
+		if tx := txFromContext(ctx); tx != nil {
+			exec = tx
+		}
+	}
 	p := q.newPH()
 	now := ts(time.Now())
-	res, err := q.db.ExecContext(ctx, q.q(fmt.Sprintf(
+	res, err := exec.ExecContext(ctx, q.q(fmt.Sprintf(
 		`UPDATE "job_queue" SET "status"='cancelled',"updated_at"=%s WHERE "id"=%s AND "status" IN ('enqueued','failed')`,
 		p.Add(now), p.Add(id),
 	)), p.Args()...)

@@ -1002,6 +1002,10 @@ c.Cancel(ctx, jobID)   // marks the job cancelled in the queue and updates the s
 Only jobs that have not yet started can be cancelled; a running job must finish
 or fail before the status row moves.
 
+Inside a transaction (`maniflex.WithTransaction`), `jobs/sql` cancels as part of
+it, as it enqueues: the cancellation takes effect when the transaction commits,
+and is undone if it rolls back.
+
 The two adapters retain a cancelled job differently: `jobs/sql` keeps the row with
 `status='cancelled'`, while `jobs/inproc` drops the entry — as it does for a
 succeeded or dead-lettered job — so its own `Inspector` reports only live jobs.

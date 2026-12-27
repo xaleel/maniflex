@@ -259,12 +259,13 @@ func (s *maniflexStatusSink) Transition(
 	return nil
 }
 
-// rowCreator is what a DBAdapter and a Tx have in common here.
-type rowCreator interface {
+// rowWriter is what a DBAdapter and a Tx have in common here.
+type rowWriter interface {
 	Create(ctx context.Context, model *maniflex.ModelMeta, record any) (any, error)
+	Update(ctx context.Context, model *maniflex.ModelMeta, id string, record any, present map[string]struct{}) (any, error)
 }
 
-func (s *maniflexStatusSink) create(ctx context.Context, db rowCreator, id string, status jobs.Status, info jobs.StatusInfo) error {
+func (s *maniflexStatusSink) create(ctx context.Context, db rowWriter, id string, status jobs.Status, info jobs.StatusInfo) error {
 	data := map[string]any{
 		"id":        id,
 		"type":      info.JobType,
@@ -285,7 +286,7 @@ func (s *maniflexStatusSink) create(ctx context.Context, db rowCreator, id strin
 	return err
 }
 
-func (s *maniflexStatusSink) update(ctx context.Context, db maniflex.DBAdapter, id string, status jobs.Status, info jobs.StatusInfo) error {
+func (s *maniflexStatusSink) update(ctx context.Context, db rowWriter, id string, status jobs.Status, info jobs.StatusInfo) error {
 	data := map[string]any{
 		"status":   string(status),
 		"attempts": info.Attempt,
@@ -336,7 +337,9 @@ func (q *statusQueue) recordEnqueued(ctx context.Context, id string, j jobs.Job)
 	}
 	var err error
 	if tx := maniflex.TxFromContext(ctx); tx != nil {
-		err = q.sink.createInTx(ctx, tx, id, info)
+		err = inSavepoint(ctx, tx, func() error {
+			return q.sink.create(ctx, tx, id, jobs.StatusEnqueued, info)
+		})
 	} else {
 		err = q.sink.Transition(ctx, id, "", jobs.StatusEnqueued, info)
 	}
@@ -345,26 +348,24 @@ func (q *statusQueue) recordEnqueued(ctx context.Context, id string, j jobs.Job)
 	}
 }
 
-// createInTx creates the "enqueued" row in the caller's transaction, where
-// jobs/sql puts the job, so that a rollback takes both. Outside it, a rolled-back
-// request left a row for a job that never existed (audit JOB-14).
+// inSavepoint runs write, which records a status through the caller's transaction,
+// where jobs/sql writes the job, so that a rollback takes both. Outside it, a
+// rolled-back request left the row describing something that never happened (audit
+// JOB-14).
 //
 // The savepoint keeps a failure to this one statement; on Postgres it would
 // otherwise abort the caller's transaction.
-func (s *maniflexStatusSink) createInTx(ctx context.Context, tx maniflex.Tx, id string, info jobs.StatusInfo) error {
-	if s.meta == nil {
-		return fmt.Errorf("jobs/maniflex: StatusSink not initialised")
-	}
+func inSavepoint(ctx context.Context, tx maniflex.Tx, write func() error) error {
 	exec, ok := tx.(interface {
 		ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	})
 	if !ok {
-		return s.create(ctx, tx, id, jobs.StatusEnqueued, info)
+		return write()
 	}
 	if _, err := exec.ExecContext(ctx, `SAVEPOINT maniflex_job_status`); err != nil {
 		return err
 	}
-	err := s.create(ctx, tx, id, jobs.StatusEnqueued, info)
+	err := write()
 	if err != nil {
 		if _, rbErr := exec.ExecContext(ctx, `ROLLBACK TO SAVEPOINT maniflex_job_status`); rbErr != nil {
 			return errors.Join(err, rbErr)
@@ -467,7 +468,15 @@ func (q *statusQueue) Cancel(ctx context.Context, id string) error {
 		return err
 	}
 	// The cancel itself stands, whatever happens to the status row.
-	if err := q.sink.Transition(ctx, id, "", jobs.StatusCancelled, jobs.StatusInfo{}); err != nil {
+	var err error
+	if tx := maniflex.TxFromContext(ctx); tx != nil {
+		err = inSavepoint(ctx, tx, func() error {
+			return q.sink.update(ctx, tx, id, jobs.StatusCancelled, jobs.StatusInfo{})
+		})
+	} else {
+		err = q.sink.Transition(ctx, id, "", jobs.StatusCancelled, jobs.StatusInfo{})
+	}
+	if err != nil {
 		logStatusFailure(id, jobs.StatusCancelled, err)
 	}
 	return nil

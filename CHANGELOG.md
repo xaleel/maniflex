@@ -20,6 +20,7 @@
 - **Bugfix:** `jobs/redis` creates its consumer group if it is missing, instead of looking idle for ever, and logs failures to promote delayed jobs or reclaim crashed ones. `jobs/sql` logs a failed reclaim.
 - **Bugfix:** the `job_statuses` row of a job enqueued in a transaction is written in that transaction, so a rollback no longer leaves a row that stays on `enqueued`. On SQLite such an enqueue hung for ever. A status row that cannot be written is logged.
 - **Bugfix (behaviour change):** the `scheduled/jobsx` job fails when the sweep had errors, as documented, so it is retried and then dead-lettered. It used to succeed with the errors in its output. The output also has `skipped` and `truncated`.
+- **Bugfix (behaviour change):** `jobs/sql` `Cancel` inside a transaction takes effect when that commits and is undone by a rollback, as `Enqueue` is. It used to take effect at once on Postgres, and to hang on SQLite.
 
 ## v0.19.0 (2026-12-25)
 

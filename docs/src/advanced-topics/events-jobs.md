@@ -629,9 +629,11 @@ adapters is a one-line change.
 > workers sharing one ID are a single consumer to Redis and share one pending
 > list, which defeats per-worker recovery.
 
-> **A `jobs/redis` entry that will not decode is kept.** It is moved to the
-> `<stream>:dead` stream with its bytes (`job`), the reason (`error`) and its
-> original `message_id`, and logged at ERROR. That stream is trimmed to roughly
+> **`jobs/redis` keeps entries it cannot run.** Each recovery counts as an
+> attempt, so a job that keeps crashing its workers stops at `MaxRetry`. Such a
+> job, and an entry that will not decode, is moved to the `<stream>:dead` stream
+> with its bytes (`job`), the reason (`error`) and its original `message_id`, and
+> logged at ERROR. That stream is trimmed to roughly
 > the latest 10,000 entries.
 
 > **Delayed jobs are promoted once, even with many replicas.** A job enqueued

@@ -34,6 +34,7 @@ type fakeEntry struct {
 	payload string
 	idle    time.Duration // how long it has sat unacked
 	acked   bool
+	lost    int64 // deliveries beyond the first, as XPENDING counts them
 }
 
 // fakeOps models a consumer group's PEL and new-message queue in memory.
@@ -49,6 +50,7 @@ type fakeOps struct {
 	renewed    map[string]int // id → times its idle was reset via Claim
 	dead       []map[string]any
 	deadErr    error // when set, AddDead fails with it
+	countErr   error // when set, DeliveryCounts fails with it
 }
 
 func newFakeOps() *fakeOps { return &fakeOps{renewed: map[string]int{}} }
@@ -91,6 +93,7 @@ func (f *fakeOps) AutoClaim(_ context.Context, _, _, _ string, minIdle time.Dura
 			continue
 		}
 		e.idle = 0 // reclaimed to us: idle resets
+		e.lost++
 		msgs = append(msgs, goredis.XMessage{ID: e.id, Values: map[string]any{"job": e.payload}})
 	}
 	return msgs, "0-0", nil
@@ -105,6 +108,23 @@ func (f *fakeOps) Ack(_ context.Context, _, _, id string) error {
 		}
 	}
 	return nil
+}
+
+func (f *fakeOps) DeliveryCounts(_ context.Context, _, _ string, ids []string) (map[string]int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.countErr != nil {
+		return nil, f.countErr
+	}
+	out := map[string]int64{}
+	for _, e := range f.pel {
+		for _, id := range ids {
+			if e.id == id && !e.acked {
+				out[id] = 1 + e.lost
+			}
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeOps) AddDead(_ context.Context, _ string, values map[string]any) error {
@@ -338,9 +358,9 @@ func TestReclaim_MalformedMessageIsAckedAndSkipped(t *testing.T) {
 	}
 }
 
-// Each delivery increments Attempts, so a job that is repeatedly reclaimed
-// because it keeps failing eventually reaches MaxRetry and dies — the reclaim
-// loop cannot run forever on a poison-but-decodable job.
+// Each delivery counts as an attempt, so a job that is repeatedly reclaimed
+// eventually reaches MaxRetry and dies — the reclaim loop cannot run forever on
+// a poison-but-decodable job. The one that was lost counts too (audit JOB-3).
 func TestReclaim_IncrementsAttemptsSoRetriesAreBounded(t *testing.T) {
 	ops := newFakeOps()
 	ops.pel = []*fakeEntry{{id: "1-1", payload: jobPayload(t, "job-a", "email"), idle: time.Minute}}
@@ -350,8 +370,22 @@ func TestReclaim_IncrementsAttemptsSoRetriesAreBounded(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("reclaim returned %d, want 1", len(got))
 	}
-	if got[0].Attempts != 1 {
-		t.Errorf("Attempts = %d after one reclaim, want 1 — the worker dead-letters at MaxRetry", got[0].Attempts)
+	if got[0].Attempts != 2 {
+		t.Errorf("Attempts = %d after one reclaim, want 2: the lost delivery and this one", got[0].Attempts)
+	}
+}
+
+// When the counts cannot be read, the reclaimed job still runs, and the
+// delivery that was certainly lost still counts.
+func TestReclaim_UnreadableDeliveryCountStillCountsTheLostOne(t *testing.T) {
+	ops := newFakeOps()
+	ops.countErr = errors.New("NOPERM")
+	ops.pel = []*fakeEntry{{id: "1-1", payload: jobPayload(t, "job-a", "email"), idle: time.Minute}}
+	q := queueWith(ops, time.Millisecond)
+
+	got := q.reclaim(context.Background(), 10)
+	if len(got) != 1 || got[0].Attempts != 2 {
+		t.Errorf("reclaimed %+v, want job-a on attempt 2", got)
 	}
 }
 

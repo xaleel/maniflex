@@ -34,7 +34,11 @@ type streamOps interface {
 	// Ack marks a message processed, removing it from the pending list.
 	Ack(ctx context.Context, stream, group, id string) error
 
-	// AddDead appends an entry that could not be decoded to the dead stream,
+	// DeliveryCounts returns how many times each of the given pending messages
+	// has been delivered. A message no longer pending is absent.
+	DeliveryCounts(ctx context.Context, stream, group string, ids []string) (map[string]int64, error)
+
+	// AddDead appends an entry that must not be handed out to the dead stream,
 	// which is trimmed to about deadStreamMaxLen.
 	AddDead(ctx context.Context, stream string, values map[string]any) error
 
@@ -79,6 +83,25 @@ func (r redisStreamOps) AutoClaim(ctx context.Context, stream, group, consumer s
 
 func (r redisStreamOps) Ack(ctx context.Context, stream, group, id string) error {
 	return r.client.XAck(ctx, stream, group, id).Err()
+}
+
+func (r redisStreamOps) DeliveryCounts(ctx context.Context, stream, group string, ids []string) (map[string]int64, error) {
+	// One XPENDING per id: a range query over them would also count the entries
+	// in between that belong to other workers.
+	cmds := make([]*goredis.XPendingExtCmd, len(ids))
+	_, err := r.client.Pipelined(ctx, func(p goredis.Pipeliner) error {
+		for i, id := range ids {
+			cmds[i] = p.XPendingExt(ctx, &goredis.XPendingExtArgs{Stream: stream, Group: group, Start: id, End: id, Count: 1})
+		}
+		return nil
+	})
+	out := make(map[string]int64, len(ids))
+	for _, c := range cmds {
+		for _, e := range c.Val() {
+			out[e.ID] = e.RetryCount
+		}
+	}
+	return out, err
 }
 
 func (r redisStreamOps) AddDead(ctx context.Context, stream string, values map[string]any) error {

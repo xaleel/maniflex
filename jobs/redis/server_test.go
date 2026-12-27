@@ -127,3 +127,65 @@ func TestServer_UndecodableEntryIsKeptOnTheDeadStream(t *testing.T) {
 		t.Errorf("%d entries pending, want only the good job", p.Count)
 	}
 }
+
+// ── JOB-3: a job that kills its worker ────────────────────────────────────────
+
+// Every delivery that ends in a crash has to count, or a job that kills its
+// worker is handed out for ever. The stored entry never changes, so the count
+// comes from Redis' own record of deliveries.
+func TestServer_CrashedDeliveriesSpendTheRetryBudget(t *testing.T) {
+	ctx := context.Background()
+	first, client := serverQueue(t, Options{ConsumerID: "w0"})
+	if _, err := first.Enqueue(ctx, jobs.Job{ID: "killer", Type: "t", MaxRetry: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if j := dequeueOne(t, first); j.Attempts != 1 {
+		t.Fatalf("first delivery: Attempts = %d, want 1", j.Attempts)
+	}
+	// Renewing is what a live worker does; it must not look like a delivery.
+	for range 5 {
+		if err := first.RenewLease(ctx, "killer", time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Each crash is a worker that never acks; the next one is a new process.
+	for want := 2; want <= 3; want++ {
+		time.Sleep(5 * time.Millisecond)
+		w := New(client, Options{Stream: first.stream, ConsumerID: fmt.Sprint("w", want), ReclaimMinIdle: time.Millisecond})
+		if j := dequeueOne(t, w); j.Attempts != want {
+			t.Fatalf("Attempts = %d after %d crashes, want %d", j.Attempts, want-1, want)
+		}
+	}
+	time.Sleep(5 * time.Millisecond)
+	w := New(client, Options{Stream: first.stream, ConsumerID: "last", ReclaimMinIdle: time.Millisecond})
+	if got, err := w.Dequeue(ctx, 10); err != nil || len(got) != 0 {
+		t.Fatalf("dequeued %+v (err %v), want the job dead-lettered: its 3 attempts are spent", got, err)
+	}
+	dead := client.XRange(ctx, first.stream+":dead", "-", "+").Val()
+	if len(dead) != 1 || !strings.Contains(fmt.Sprint(dead[0].Values["job"]), "killer") {
+		t.Errorf("dead stream holds %v, want the job", dead)
+	}
+	if p := client.XPending(ctx, first.stream, first.group).Val(); p.Count != 0 {
+		t.Errorf("%d entries still pending, want 0", p.Count)
+	}
+}
+
+// Attempts spent before a retry and deliveries lost since then add up.
+func TestServer_CrashAfterARetryAddsToTheAttemptsAlreadySpent(t *testing.T) {
+	ctx := context.Background()
+	q, client := serverQueue(t, Options{ConsumerID: "w0"})
+	if _, err := q.Enqueue(ctx, jobs.Job{ID: "j", Type: "t", MaxRetry: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Nack(ctx, dequeueOne(t, q).ID, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if j := dequeueOne(t, q); j.Attempts != 2 {
+		t.Fatalf("Attempts = %d after a Nack, want 2", j.Attempts)
+	}
+	time.Sleep(5 * time.Millisecond)
+	w := New(client, Options{Stream: q.stream, ConsumerID: "w1", ReclaimMinIdle: time.Millisecond})
+	if j := dequeueOne(t, w); j.Attempts != 3 {
+		t.Errorf("Attempts = %d after a Nack and a crash, want 3", j.Attempts)
+	}
+}

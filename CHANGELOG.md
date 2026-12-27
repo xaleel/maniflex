@@ -6,6 +6,7 @@
 - **Bugfix:** the queue `jobs/maniflex.Mount` returns keeps the inner queue's lease renewal, requeue and `Inspector`. Without renewal, a job running longer than its lease (5 minutes by default) was reclaimed and ran twice.
 - **Bugfix (behaviour change):** `jobs/redis` silently deleted every job enqueued with a `Backoff`, and `jobs/sql` ignored the policy. Both now store it. **Migrate:** `Enqueue` on them returns an error for a `Backoff` type other than `jobs.FixedBackoff` and `jobs.ExponentialBackoff`.
 - **Bugfix:** `jobs/redis` moves an entry it cannot decode to `<stream>:dead` and logs it, instead of deleting it.
+- **Bugfix:** `jobs/redis` counts a delivery lost to a crashed worker as an attempt. A job that killed its worker was redelivered every `ReclaimMinIdle` for ever; at `MaxRetry` it now goes to `<stream>:dead`.
 
 ## v0.19.0 (2026-12-25)
 

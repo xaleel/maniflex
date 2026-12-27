@@ -263,7 +263,7 @@ func (q *Queue) Dequeue(ctx context.Context, n int) ([]jobs.Job, error) {
 
 	var out []jobs.Job
 	for _, s := range streams {
-		out = append(out, q.collect(ctx, s.Messages)...)
+		out = append(out, q.collect(ctx, s.Messages, nil)...)
 	}
 	return out, nil
 }
@@ -278,7 +278,35 @@ func (q *Queue) reclaim(ctx context.Context, n int) []jobs.Job {
 	if err != nil {
 		return nil // transient; the next Dequeue tries again
 	}
-	return q.collect(ctx, msgs)
+	if len(msgs) == 0 {
+		return nil
+	}
+	return q.collect(ctx, msgs, q.deliveries(ctx, msgs))
+}
+
+// deliveries returns how many times each reclaimed message has been delivered,
+// this time included. Redis keeps the count per pending entry; claiming raises
+// it and renewing a lease does not. The entry itself never changes, so without
+// this every reclaim looked like the first delivery, and a job that crashed its
+// worker was handed out for ever instead of reaching MaxRetry (audit JOB-3).
+//
+// If the counts cannot be read, a reclaimed message was still delivered at
+// least once before.
+func (q *Queue) deliveries(ctx context.Context, msgs []goredis.XMessage) map[string]int {
+	ids := make([]string, len(msgs))
+	for i, m := range msgs {
+		ids[i] = m.ID
+	}
+	counts, err := q.ops.DeliveryCounts(ctx, q.stream, q.group, ids)
+	if err != nil {
+		slog.Default().Warn("jobs/redis: reading delivery counts failed, assuming one earlier delivery",
+			slog.String("stream", q.stream), slog.String("error", err.Error()))
+	}
+	out := make(map[string]int, len(ids))
+	for _, id := range ids {
+		out[id] = max(int(counts[id]), 2)
+	}
+	return out
 }
 
 // decodeJob reads a stored job. Backoff is an interface, which JSON writes but
@@ -298,9 +326,11 @@ func decodeJob(raw string) (jobs.Job, error) {
 	return stored.Job, nil
 }
 
-// quarantine moves an entry that will not decode to the dead stream, since a
-// retry would read the same bytes and fail the same way. It is acked only once
-// the copy is stored; otherwise it stays pending and a later reclaim tries again.
+// quarantine moves an entry that must not be handed out to the dead stream: one
+// that will not decode, since a retry would read the same bytes and fail the
+// same way, or one that has used up its attempts by crashing its workers. It is
+// acked only once the copy is stored; otherwise it stays pending and a later
+// reclaim tries again.
 func (q *Queue) quarantine(ctx context.Context, msg goredis.XMessage, raw string, reason error) {
 	log := slog.Default().With(slog.String("stream", q.stream), slog.String("message_id", msg.ID),
 		slog.String("error", reason.Error()))
@@ -308,18 +338,19 @@ func (q *Queue) quarantine(ctx context.Context, msg goredis.XMessage, raw string
 	if err := q.ops.AddDead(ctx, dead, map[string]any{
 		"job": raw, "error": reason.Error(), "message_id": msg.ID,
 	}); err != nil {
-		log.Error("jobs/redis: entry cannot be decoded, and moving it to the dead stream failed",
+		log.Error("jobs/redis: moving an entry that cannot run to the dead stream failed",
 			slog.String("dead_stream", dead), slog.String("move_error", err.Error()))
 		return
 	}
-	log.Error("jobs/redis: entry cannot be decoded, moved to the dead stream", slog.String("dead_stream", dead))
+	log.Error("jobs/redis: entry cannot run, moved to the dead stream", slog.String("dead_stream", dead))
 	_ = q.ops.Ack(ctx, q.stream, q.group, msg.ID)
 }
 
 // collect turns claimed stream messages into jobs, quarantining any that will
 // not decode, and records each in the pending map so Ack/Nack/RenewLease can
-// address it.
-func (q *Queue) collect(ctx context.Context, msgs []goredis.XMessage) []jobs.Job {
+// address it. deliveries holds the delivery count of each reclaimed message; one
+// it does not hold was delivered for the first time.
+func (q *Queue) collect(ctx context.Context, msgs []goredis.XMessage, deliveries map[string]int) []jobs.Job {
 	var out []jobs.Job
 	for _, msg := range msgs {
 		raw, _ := msg.Values["job"].(string)
@@ -328,7 +359,15 @@ func (q *Queue) collect(ctx context.Context, msgs []goredis.XMessage) []jobs.Job
 			q.quarantine(ctx, msg, raw, err)
 			continue
 		}
-		j.Attempts++
+		spent := j.Attempts + max(deliveries[msg.ID], 1) - 1
+		if limit := jobs.MaxRetryFor(j); spent >= limit && deliveries[msg.ID] > 1 {
+			// Its last worker died running it and never got to dead-letter it, and
+			// the next one would probably die too. jobs/sql does the same.
+			q.quarantine(ctx, msg, raw, fmt.Errorf(
+				"no worker finished the job in %d attempts (MaxRetry %d): each crashed or stopped renewing", spent, limit))
+			continue
+		}
+		j.Attempts = spent + 1
 		q.pendingMu.Lock()
 		q.pending[j.ID] = pendingEntry{msgID: msg.ID, job: j}
 		q.pendingMu.Unlock()

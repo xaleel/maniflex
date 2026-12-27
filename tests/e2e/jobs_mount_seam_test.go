@@ -18,7 +18,9 @@ import (
 
 	"github.com/xaleel/maniflex"
 	"github.com/xaleel/maniflex/jobs"
+	"github.com/xaleel/maniflex/jobs/inproc"
 	jobsmaniflex "github.com/xaleel/maniflex/jobs/maniflex"
+	jobssql "github.com/xaleel/maniflex/jobs/sql"
 	"github.com/xaleel/maniflex/tests/e2e/testutil"
 )
 
@@ -262,5 +264,145 @@ func TestMountSeam_NonBlockingInnerIsNotAdvertisedAsBlocking(t *testing.T) {
 
 	if _, ok := wrapped.(jobs.BlockingSource); ok {
 		t.Fatal("the wrapper claims jobs.BlockingSource for an inner queue that has none")
+	}
+}
+
+// ── optional capabilities survive the wrapper (audit JOB-1) ───────────────────
+
+// The Worker finds lease renewal and budget-free requeue by type assertion on
+// its Source, which under the documented wiring is the wrapper. Hiding them
+// raised no error: jobs longer than the lease were reclaimed and ran twice.
+func TestMountSeam_EveryCapabilityOfARealQueueSurvives(t *testing.T) {
+	t.Parallel()
+	db := rawJobsDB(t)
+	for name, inner := range map[string]jobs.Queue{
+		"sql":    jobssql.New(db),
+		"inproc": inproc.New(),
+	} {
+		wrapped := mountInner(t, inner)
+		for iface, has := range map[string]func(any) bool{
+			"Source":         func(v any) bool { _, ok := v.(jobs.Source); return ok },
+			"Cancellable":    func(v any) bool { _, ok := v.(jobs.Cancellable); return ok },
+			"BlockingSource": func(v any) bool { _, ok := v.(jobs.BlockingSource); return ok },
+			"LeaseRenewer":   func(v any) bool { _, ok := v.(jobs.LeaseRenewer); return ok },
+			"Requeuer":       func(v any) bool { _, ok := v.(jobs.Requeuer); return ok },
+			"Inspector":      func(v any) bool { _, ok := v.(jobs.Inspector); return ok },
+		} {
+			if has(inner) && !has(wrapped) {
+				t.Errorf("%s: the mounted queue lost jobs.%s", name, iface)
+			}
+		}
+	}
+}
+
+// capableInner adds the capabilities jobs/sql and jobs/redis have.
+type capableInner struct {
+	*recordingInner
+	renewed  []string
+	requeued []jobs.Job
+}
+
+func (q *capableInner) RenewLease(_ context.Context, id string, _ time.Duration) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.renewed = append(q.renewed, id)
+	return nil
+}
+
+func (q *capableInner) Requeue(_ context.Context, j jobs.Job, _ time.Duration) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.requeued = append(q.requeued, j)
+	return nil
+}
+
+func (q *capableInner) Get(_ context.Context, id string) (jobs.JobState, error) {
+	return jobs.JobState{Job: jobs.Job{ID: id}}, nil
+}
+
+func (q *capableInner) List(context.Context, jobs.ListQuery) ([]jobs.JobState, error) {
+	return []jobs.JobState{{}, {}}, nil
+}
+
+// blockingCapableInner has every capability at once.
+type blockingCapableInner struct{ *capableInner }
+
+func (q *blockingCapableInner) DequeueBlocking(ctx context.Context, n int, _ time.Duration) ([]jobs.Job, error) {
+	return q.Dequeue(ctx, n)
+}
+
+// End to end through a Worker: a long handler's lease is renewed and a job of
+// an unhandled type is requeued rather than nacked, with and without long-poll.
+func TestMountSeam_WorkerRenewsAndRequeuesThroughTheWrapper(t *testing.T) {
+	t.Parallel()
+	for _, blocking := range []bool{false, true} {
+		c := &capableInner{recordingInner: &recordingInner{pending: []jobs.Job{
+			{ID: "slow", Type: "slow", Attempts: 1},
+			{ID: "stranger", Type: "nobody-handles-this", Attempts: 1},
+		}}}
+		var inner jobs.Queue = c
+		if blocking {
+			inner = &blockingCapableInner{c}
+		}
+		wrapped := mountInner(t, inner)
+		w, err := jobs.NewWorker(jobs.WorkerConfig{
+			Source:      wrapped.(jobs.Source),
+			Concurrency: 2,
+			LeaseRenew:  10 * time.Millisecond,
+			Handlers: map[string]jobs.Handler{"slow": func(context.Context, jobs.Job) (jobs.Result, error) {
+				time.Sleep(150 * time.Millisecond)
+				return jobs.Result{}, nil
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		runDone := make(chan struct{})
+		go func() { defer close(runDone); _ = w.Run(ctx) }()
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+		<-runDone
+		if err := w.Shutdown(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		c.mu.Lock()
+		if len(c.renewed) == 0 || c.renewed[0] != "slow" {
+			t.Errorf("blocking=%v: renewed %v, want the running job's lease renewed", blocking, c.renewed)
+		}
+		if len(c.requeued) != 1 || c.requeued[0].ID != "stranger" || len(c.nacked) != 0 {
+			t.Errorf("blocking=%v: requeued %v, nacked %v; want the unhandled job requeued without spending an attempt",
+				blocking, c.requeued, c.nacked)
+		}
+		c.mu.Unlock()
+
+		insp, ok := wrapped.(jobs.Inspector)
+		if !ok {
+			t.Fatal("the mounted queue lost jobs.Inspector")
+		}
+		if st, err := insp.Get(context.Background(), "x"); err != nil || st.ID != "x" {
+			t.Errorf("Get = %v, %v; want the inner queue's answer", st, err)
+		}
+		if l, err := insp.List(context.Background(), jobs.ListQuery{}); err != nil || len(l) != 2 {
+			t.Errorf("List = %v, %v; want the inner queue's answer", l, err)
+		}
+	}
+}
+
+// The converse for Requeuer: claiming it for a queue without it would skip the
+// Worker's Nack fallback, and the job would never go back.
+func TestMountSeam_RequeuerIsNotInvented(t *testing.T) {
+	t.Parallel()
+	for _, inner := range []jobs.Queue{&recordingInner{}, &blockingInner{&recordingInner{}}} {
+		wrapped := mountInner(t, inner)
+		if _, ok := wrapped.(jobs.Requeuer); ok {
+			t.Errorf("%T: the wrapper claims jobs.Requeuer for an inner queue that has none", inner)
+		}
+		if lr, ok := wrapped.(jobs.LeaseRenewer); ok {
+			if err := lr.RenewLease(context.Background(), "x", time.Second); err != nil {
+				t.Errorf("%T: RenewLease on a queue without leases = %v, want nil", inner, err)
+			}
+		}
 	}
 }

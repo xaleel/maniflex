@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Bugfix:** `jobs/sql` on Postgres no longer returns no jobs while work is waiting when many workers compete for few `GroupKey`s. Each claim now considers only a key's first ready job, so workers move on to another key instead of colliding, and one key's backlog no longer fills a batch.
+- **Bugfix:** the queue `jobs/maniflex.Mount` returns keeps the inner queue's lease renewal, requeue and `Inspector`. Without renewal, a job running longer than its lease (5 minutes by default) was reclaimed and ran twice.
 
 ## v0.19.0 (2026-12-25)
 

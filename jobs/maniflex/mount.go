@@ -122,8 +122,9 @@ type MountOptions struct {
 // The returned Queue wraps q: each Enqueue/EnqueueAt/EnqueueBatch call creates an
 // "enqueued" status row so clients can poll /job_statuses/:id immediately after
 // enqueueing. When q implements jobs.Cancellable, Cancel updates the row to
-// "cancelled". When q implements jobs.BlockingSource, the returned queue also
-// advertises that interface so the worker can use it.
+// "cancelled". The optional capabilities q has (jobs.BlockingSource,
+// jobs.LeaseRenewer, jobs.Requeuer, jobs.Inspector) carry over to the returned
+// queue, so the worker can use them.
 //
 // If server.DB() is non-nil at call time (e.g. when called from testutil's
 // Middleware hook after SetDB has run), AutoMigrate is called immediately so the
@@ -172,13 +173,30 @@ func Mount(server *maniflex.Server, q jobs.Queue, opts ...MountOptions) (jobs.St
 
 	sink := &maniflexStatusSink{srv: server, meta: meta}
 
-	sq := &statusQueue{inner: q, sink: sink}
-	var wrapped jobs.Queue = sq
-	if _, ok := q.(jobs.BlockingSource); ok {
-		wrapped = &blockingStatusQueue{statusQueue: sq}
-	}
+	return sink, wrapQueue(&statusQueue{inner: q, sink: sink}), nil
+}
 
-	return sink, wrapped, nil
+// wrapQueue returns sq with the optional capabilities its inner queue has. The
+// Worker finds them by type assertion on its Source, so one the wrapper hides is
+// silently off: without LeaseRenewer every job outlasting its lease was
+// reclaimed and run twice (audit JOB-1).
+//
+// BlockingSource and Requeuer get a type each because the Worker behaves
+// differently without them. LeaseRenewer, Inspector and Cancellable are always
+// present on statusQueue, which answers for an inner queue that lacks them.
+func wrapQueue(sq *statusQueue) jobs.Queue {
+	_, blocking := sq.inner.(jobs.BlockingSource)
+	_, requeues := sq.inner.(jobs.Requeuer)
+	switch {
+	case blocking && requeues:
+		return &blockingRequeuingStatusQueue{blockingStatusQueue{sq}, requeuer{sq}}
+	case blocking:
+		return &blockingStatusQueue{sq}
+	case requeues:
+		return &requeuingStatusQueue{sq, requeuer{sq}}
+	default:
+		return sq
+	}
 }
 
 // ── StatusSink implementation ─────────────────────────────────────────────────
@@ -383,16 +401,67 @@ func (q *statusQueue) Cancel(ctx context.Context, id string) error {
 	return nil
 }
 
-// ── blockingStatusQueue ───────────────────────────────────────────────────────
-// Returned by Mount when the inner queue implements jobs.BlockingSource,
-// so the worker can advertise the interface and avoid idle polling.
+// RenewLease implements jobs.LeaseRenewer. A queue without leases has nothing to
+// renew, so there it does nothing.
+func (q *statusQueue) RenewLease(ctx context.Context, id string, d time.Duration) error {
+	if lr, ok := q.inner.(jobs.LeaseRenewer); ok {
+		return lr.RenewLease(ctx, id, d)
+	}
+	return nil
+}
+
+func (q *statusQueue) inspector() (jobs.Inspector, error) {
+	i, ok := q.inner.(jobs.Inspector)
+	if !ok {
+		return nil, fmt.Errorf("jobs: inner queue does not implement jobs.Inspector")
+	}
+	return i, nil
+}
+
+// Get implements jobs.Inspector. It fails when the inner queue does not.
+func (q *statusQueue) Get(ctx context.Context, id string) (jobs.JobState, error) {
+	i, err := q.inspector()
+	if err != nil {
+		return jobs.JobState{}, err
+	}
+	return i.Get(ctx, id)
+}
+
+// List implements jobs.Inspector. It fails when the inner queue does not.
+func (q *statusQueue) List(ctx context.Context, lq jobs.ListQuery) ([]jobs.JobState, error) {
+	i, err := q.inspector()
+	if err != nil {
+		return nil, err
+	}
+	return i.List(ctx, lq)
+}
+
+// ── capability wrappers (see wrapQueue) ───────────────────────────────────────
 
 type blockingStatusQueue struct {
 	*statusQueue
 }
 
-func (q *blockingStatusQueue) DequeueBlocking(ctx context.Context, n int, max time.Duration) ([]jobs.Job, error) {
+func (q blockingStatusQueue) DequeueBlocking(ctx context.Context, n int, max time.Duration) ([]jobs.Job, error) {
 	return q.inner.(jobs.BlockingSource).DequeueBlocking(ctx, n, max)
+}
+
+// requeuer adds jobs.Requeuer. It names its queue rather than embedding it, so
+// it can sit beside another wrapper of the same queue.
+type requeuer struct{ q *statusQueue }
+
+func (r requeuer) Requeue(ctx context.Context, j jobs.Job, delay time.Duration) error {
+	return r.q.inner.(jobs.Requeuer).Requeue(ctx, j, delay)
+}
+
+type requeuingStatusQueue struct {
+	*statusQueue
+	requeuer
+}
+
+type blockingRequeuingStatusQueue struct {
+	blockingStatusQueue
+	requeuer
 }
 
 // ── compile-time interface checks ─────────────────────────────────────────────
@@ -401,5 +470,10 @@ var (
 	_ jobs.Queue          = (*statusQueue)(nil)
 	_ jobs.Source         = (*statusQueue)(nil)
 	_ jobs.Cancellable    = (*statusQueue)(nil)
+	_ jobs.LeaseRenewer   = (*statusQueue)(nil)
+	_ jobs.Inspector      = (*statusQueue)(nil)
 	_ jobs.BlockingSource = (*blockingStatusQueue)(nil)
+	_ jobs.Requeuer       = (*requeuingStatusQueue)(nil)
+	_ jobs.BlockingSource = (*blockingRequeuingStatusQueue)(nil)
+	_ jobs.Requeuer       = (*blockingRequeuingStatusQueue)(nil)
 )

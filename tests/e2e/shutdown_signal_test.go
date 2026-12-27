@@ -15,7 +15,6 @@ package e2e
 import (
 	"context"
 	"fmt"
-	"net"
 	"net/http"
 	"testing"
 	"time"
@@ -49,15 +48,7 @@ func streamServer(t *testing.T, budget time.Duration, watchSignal bool) (
 ) {
 	t.Helper()
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	ln.Close()
-	_, portStr, _ := net.SplitHostPort(addr)
-	port := 0
-	fmt.Sscan(portStr, &port)
+	port := freePort(t)
 
 	svc = &stopWatcher{stopped: make(chan struct{})}
 	hookErr = make(chan error, 1)

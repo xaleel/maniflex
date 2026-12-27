@@ -25,13 +25,7 @@ import (
 func startRealServer(t *testing.T, cfg maniflex.Config) string {
 	t.Helper()
 
-	// Take a port, then hand it straight back — a race in principle, fine in a test.
-	probe, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve port: %v", err)
-	}
-	port := probe.Addr().(*net.TCPAddr).Port
-	probe.Close()
+	port := freePort(t)
 
 	cfg.Port = port
 	cfg.PathPrefix = "/api"

@@ -11,7 +11,6 @@ package e2e
 import (
 	"context"
 	"fmt"
-	"net"
 	"net/http"
 	"sync"
 	"testing"
@@ -315,19 +314,7 @@ type shutdownServer struct {
 func newShutdownServer(t *testing.T, opts shutdownOptions) *shutdownServer {
 	t.Helper()
 
-	// Pick a random free port — avoids port 8080 conflicts and allows full parallelism.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	addr := ln.Addr().String()
-	// Close the listener so the Server server can bind to the same address.
-	// There is a tiny TOCTOU race here, but on loopback it's acceptable for tests.
-	ln.Close()
-
-	_, portStr, _ := net.SplitHostPort(addr)
-	port := 0
-	fmt.Sscan(portStr, &port)
+	port := freePort(t)
 
 	server := maniflex.New(maniflex.Config{
 		Port:            port,

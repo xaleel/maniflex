@@ -48,14 +48,8 @@ func (s *slowBootService) Stop(context.Context) error {
 func TestShutdownDuringBoot_NeverOpensTheListener(t *testing.T) {
 	t.Parallel()
 
-	// A port that is free and, unlike :0, knowable in advance — we have to be able
-	// to prove nothing ever bound it.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve port: %v", err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	ln.Close()
+	// Knowable in advance, unlike :0, so that we can prove nothing ever bound it.
+	port := freePort(t)
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 
 	svc := &slowBootService{entered: make(chan struct{}), release: make(chan struct{})}

@@ -10,7 +10,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -275,21 +274,6 @@ func newLifecycleServer(t *testing.T, setup func(*maniflex.Server), cfg maniflex
 
 	t.Cleanup(cancel)
 	return &lifecycleServer{url: baseURL, server: server, cancel: cancel, done: ch}
-}
-
-// freePort grabs a free TCP port on loopback and releases it for re-binding.
-func freePort(t *testing.T) int {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	addr := ln.Addr().String()
-	ln.Close()
-	_, portStr, _ := net.SplitHostPort(addr)
-	port := 0
-	fmt.Sscan(portStr, &port)
-	return port
 }
 
 func equalStrings(a, b []string) bool {

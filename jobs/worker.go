@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"runtime"
 	"slices"
 	"strconv"
@@ -614,6 +615,15 @@ func (w *Worker) markDead(ctx context.Context, j Job, err error) {
 	if w.cfg.DLQType == "" {
 		return
 	}
+	if j.Type == w.cfg.DLQType {
+		// Routing it again would wrap it in a new dead-letter job, which would fail
+		// too, for as long as the handler is broken (audit JOB-7).
+		w.cfg.Logger.Error("[jobs] dead-letter job failed, not routing it again",
+			slog.String("job_id", j.ID),
+			slog.String("error", err.Error()),
+		)
+		return
+	}
 	if _, ok := w.cfg.Handlers[w.cfg.DLQType]; !ok {
 		return
 	}
@@ -631,6 +641,10 @@ func (w *Worker) markDead(ctx context.Context, j Job, err error) {
 	dlq.ID = ""
 	dlq.Type = w.cfg.DLQType
 	dlq.Payload = json.RawMessage(raw)
+	// The dead-letter job has not run or been passed over yet.
+	dlq.Attempts = 0
+	dlq.Headers = maps.Clone(j.Headers)
+	delete(dlq.Headers, HeaderUnhandledRequeues)
 	if _, enqErr := q.Enqueue(ctx, dlq); enqErr != nil {
 		w.cfg.Logger.Error("[jobs] dlq enqueue failed",
 			slog.String("job_id", j.ID),

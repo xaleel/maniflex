@@ -927,7 +927,8 @@ When a handler returns an error the worker re-queues the job after an
 exponential backoff (base 1 s, cap 5 min). After `Job.MaxRetry` attempts the
 job is marked `dead` and the status row records the final error. Set
 `WorkerConfig.DLQType` to route dead jobs to a separate handler for inspection
-or alerting.
+or alerting. If that handler fails too, its job is retried and then dead-lettered
+like any other, but not routed again.
 
 `Job.Backoff` overrides the policy per job:
 

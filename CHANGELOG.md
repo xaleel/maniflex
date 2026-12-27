@@ -11,6 +11,7 @@
 - **Bugfix:** a `jobs/sql` worker whose lease lapsed can no longer overwrite a job another worker has since claimed, which let it run a third time and broke its `GroupKey`. Its `Ack`, `Nack`, `Dead`, `Requeue` and `RenewLease` return an error instead.
 - **Feature:** `jobs.Worker.Stop()` stops taking jobs and lets running handlers finish; call `Shutdown` after it.
 - **Bugfix (behaviour change):** a job interrupted by cancelling the worker's context is requeued without spending an attempt. Every deploy used to cost running jobs a retry, and dead-lettered those on their last one. `Shutdown` also waits for jobs claimed just before the stop.
+- **Bugfix:** a `DLQType` job whose own handler fails is dropped after its retries, with an ERROR log. It used to be wrapped in a new dead-letter job, endlessly. On `jobs/redis` a dead-letter job also gets its own retries now.
 
 ## v0.19.0 (2026-12-25)
 

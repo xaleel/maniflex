@@ -616,6 +616,9 @@ adapters is a one-line change.
 > the same way, and it never reaches the code that would otherwise dead-letter
 > it. The sweep is rate-limited to roughly a tenth of the lease, so crash
 > recovery lags the timeout slightly rather than costing a write on every poll.
+> On Postgres leases are measured by the database's clock, so replicas whose clocks
+> disagree do not take each other's jobs. `EnqueueAt` and retry delays use the
+> clocks of the hosts involved, so keep those in sync if the exact time matters.
 
 > **`jobs/redis` recovers jobs from a crashed worker.** A worker that dies after
 > claiming a job but before completing it leaves the job in the consumer group's

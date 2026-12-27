@@ -187,6 +187,13 @@ type Queue struct {
 	claimsMu sync.Mutex
 	claims   map[string]int
 
+	// The last reading of the database's clock, and this process's at that moment.
+	// See leaseNow.
+	clockMu    sync.Mutex
+	clockAsked time.Time
+	clockDB    time.Time
+	clockLocal time.Time
+
 	retention time.Duration // see WithRetention; 0 keeps everything
 	pruneMu   sync.Mutex
 	nextPrune time.Time
@@ -382,8 +389,9 @@ func (q *Queue) Dequeue(ctx context.Context, n int) ([]jobs.Job, error) {
 
 	for attempt := 0; ; attempt++ {
 		now := time.Now()
-		leaseUntil := ts(now.Add(q.lease))
-		nowStr := ts(now)
+		leaseNow := q.leaseNow(ctx)
+		leaseUntil := ts(leaseNow.Add(q.lease))
+		nowStr, leaseNowStr := ts(now), ts(leaseNow)
 
 		var (
 			claimed []jobs.Job
@@ -391,9 +399,9 @@ func (q *Queue) Dequeue(ctx context.Context, n int) ([]jobs.Job, error) {
 			err     error
 		)
 		if q.isPG {
-			claimed, poison, err = q.dequeuePG(ctx, n, nowStr, leaseUntil)
+			claimed, poison, err = q.dequeuePG(ctx, n, nowStr, leaseNowStr, leaseUntil)
 		} else {
-			claimed, poison, err = q.dequeueSQLite(ctx, n, nowStr, leaseUntil)
+			claimed, poison, err = q.dequeueSQLite(ctx, n, nowStr, leaseNowStr, leaseUntil)
 		}
 		if err == nil {
 			// After the result set is closed, never during the scan: on SQLite the
@@ -474,7 +482,7 @@ SET "status" = CASE WHEN %[1]s THEN 'dead' ELSE 'enqueued' END,
     "lease_until" = NULL,
     "updated_at" = %[3]s
 WHERE "status" = 'running' AND ("lease_until" IS NULL OR "lease_until" < %[4]s)`,
-		spent, p.Add(reclaimLastError), p.Add(now), p.Add(now),
+		spent, p.Add(reclaimLastError), p.Add(now), p.Add(ts(q.leaseNow(ctx))),
 	)
 	// A running row always carries a lease — the claim stamps both in one
 	// statement — so the IS NULL arm should never match. It is there because a
@@ -534,7 +542,7 @@ func rankedDedup(src string) string {
 // work. It also let one key's backlog fill the LIMIT, of which one job was kept.
 //
 // The first-job ordering ends in "id" because claimers must agree on the row.
-func (q *Queue) dequeuePG(ctx context.Context, n int, nowStr, leaseUntil string) ([]jobs.Job, []poisonRow, error) {
+func (q *Queue) dequeuePG(ctx context.Context, n int, nowStr, leaseNowStr, leaseUntil string) ([]jobs.Job, []poisonRow, error) {
 	p := q.newPH()
 	// Placeholders are added in the order they appear in the string.
 	query := fmt.Sprintf(`
@@ -562,8 +570,8 @@ UPDATE "job_queue"
 SET "status" = 'running', "lease_until" = %s, "attempts" = "attempts" + 1, "updated_at" = %s
 WHERE "id" IN (SELECT "id" FROM "locked")
 RETURNING `+claimedColumns,
-		p.Add(nowStr), p.Add(nowStr), // ready: not_before, lease_until
-		p.Add(nowStr), p.Add(nowStr), // first of its key: the same two
+		p.Add(nowStr), p.Add(leaseNowStr), // ready: not_before, lease_until
+		p.Add(nowStr), p.Add(leaseNowStr), // first of its key: the same two
 		p.Add(n), // LIMIT
 		p.Add(leaseUntil), p.Add(nowStr),
 	)
@@ -598,7 +606,7 @@ RETURNING `+claimedColumns,
 // to interleave in. Requires SQLite 3.35 (2021). The dedup subquery adds the
 // group_key guarantee (audit JB-2); the write lock covers concurrency, so no
 // retry is needed here.
-func (q *Queue) dequeueSQLite(ctx context.Context, n int, nowStr, leaseUntil string) ([]jobs.Job, []poisonRow, error) {
+func (q *Queue) dequeueSQLite(ctx context.Context, n int, nowStr, leaseNowStr, leaseUntil string) ([]jobs.Job, []poisonRow, error) {
 	p := q.newPH()
 	// SQLite uses positional "?" placeholders, so every p.Add below is called in
 	// the exact left-to-right order its placeholder appears in the query: the two
@@ -626,7 +634,7 @@ WHERE "id" IN (
 )
 RETURNING `+claimedColumns,
 		p.Add(leaseUntil), p.Add(nowStr), // SET
-		p.Add(nowStr), p.Add(nowStr), // ready: not_before, lease_until
+		p.Add(nowStr), p.Add(leaseNowStr), // ready: not_before, lease_until
 		p.Add(n), // LIMIT
 	)
 	rows, err := q.db.QueryContext(ctx, q.q(query), p.Args()...)
@@ -772,9 +780,8 @@ func (q *Queue) Dead(ctx context.Context, id string, jobErr error) error {
 
 func (q *Queue) RenewLease(ctx context.Context, id string, d time.Duration) error {
 	p := q.newPH()
-	now := time.Now()
-	until := ts(now.Add(d))
-	nowStr := ts(now)
+	until := ts(q.leaseNow(ctx).Add(d))
+	nowStr := ts(time.Now())
 
 	// Never shorten. A renewal extends a lease; it must not reduce one. The worker
 	// renews with a short horizon (LeaseRenew*3, 90s by default) that is smaller

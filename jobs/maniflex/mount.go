@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	maniflex "github.com/xaleel/maniflex"
@@ -113,6 +114,11 @@ type MountOptions struct {
 	// AdminRole is the role that bypasses the per-actor force-filter.
 	// Default: "admin".
 	AdminRole string
+
+	// Retention is how long the row of a finished job — succeeded, dead or
+	// cancelled — is kept. Older ones are deleted as further jobs finish. Default:
+	// 0, which keeps them for ever. To delete on a schedule of your own, use Pruner.
+	Retention time.Duration
 }
 
 // Mount registers StatusModel with server, installs the write-blocker and
@@ -143,6 +149,7 @@ func Mount(server *maniflex.Server, q jobs.Queue, opts ...MountOptions) (jobs.St
 		if opts[0].AdminRole != "" {
 			opt.AdminRole = opts[0].AdminRole
 		}
+		opt.Retention = opts[0].Retention
 	}
 	if err := server.Register(StatusModel{}, maniflex.ModelConfig{
 		TableName: opt.TableName,
@@ -171,7 +178,7 @@ func Mount(server *maniflex.Server, q jobs.Queue, opts ...MountOptions) (jobs.St
 		}
 	}
 
-	sink := &maniflexStatusSink{srv: server, meta: meta}
+	sink := &maniflexStatusSink{srv: server, meta: meta, retention: opt.Retention}
 
 	return sink, wrapQueue(&statusQueue{inner: q, sink: sink}), nil
 }
@@ -204,6 +211,10 @@ func wrapQueue(sq *statusQueue) jobs.Queue {
 type maniflexStatusSink struct {
 	srv  *maniflex.Server
 	meta *maniflex.ModelMeta
+
+	retention time.Duration
+	pruneMu   sync.Mutex
+	nextPrune time.Time
 }
 
 func (s *maniflexStatusSink) Transition(
@@ -235,8 +246,15 @@ func (s *maniflexStatusSink) Transition(
 		return nil
 
 	default:
-		return s.update(ctx, db, id, to, info)
+		if err := s.update(ctx, db, id, to, info); err != nil {
+			return err
+		}
 	}
+	switch to {
+	case jobs.StatusSucceeded, jobs.StatusDead, jobs.StatusCancelled:
+		s.applyRetention(ctx)
+	}
+	return nil
 }
 
 func (s *maniflexStatusSink) create(ctx context.Context, db maniflex.DBAdapter, id string, status jobs.Status, info jobs.StatusInfo) error {
@@ -470,6 +488,7 @@ var (
 	_ jobs.Queue          = (*statusQueue)(nil)
 	_ jobs.Source         = (*statusQueue)(nil)
 	_ jobs.Cancellable    = (*statusQueue)(nil)
+	_ Pruner              = (*maniflexStatusSink)(nil)
 	_ jobs.LeaseRenewer   = (*statusQueue)(nil)
 	_ jobs.Inspector      = (*statusQueue)(nil)
 	_ jobs.BlockingSource = (*blockingStatusQueue)(nil)

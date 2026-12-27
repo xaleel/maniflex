@@ -81,6 +81,8 @@ type config struct {
 	lease  time.Duration
 	kp     maniflex.KeyProvider
 	keyID  string
+
+	retention time.Duration
 }
 
 func newConfig(opts []Option) (config, error) {
@@ -184,6 +186,10 @@ type Queue struct {
 	// Queue finalises it. See held.
 	claimsMu sync.Mutex
 	claims   map[string]int
+
+	retention time.Duration // see WithRetention; 0 keeps everything
+	pruneMu   sync.Mutex
+	nextPrune time.Time
 }
 
 // New creates a Queue backed by db. The dialect is auto-detected from
@@ -202,7 +208,7 @@ func New(db *stdsql.DB, opts ...Option) *Queue {
 	return &Queue{
 		db: db, isPG: resolveIsPG(c.driver, db), table: c.table,
 		cipher: c.cipher, lease: c.lease, kp: c.kp, keyID: c.keyID,
-		claims: map[string]int{},
+		claims: map[string]int{}, retention: c.retention,
 	}
 }
 
@@ -372,6 +378,7 @@ func (q *Queue) Dequeue(ctx context.Context, n int) ([]jobs.Job, error) {
 	// does with XAUTOCLAIM (audit JB-3/NEW-2). Best-effort: a failure here must
 	// not stall the queue, and the next Dequeue tries again.
 	q.reclaimExpired(ctx)
+	q.applyRetention(ctx)
 
 	for attempt := 0; ; attempt++ {
 		now := time.Now()

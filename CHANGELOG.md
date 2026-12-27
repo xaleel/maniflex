@@ -13,6 +13,7 @@
 - **Bugfix (behaviour change):** a job interrupted by cancelling the worker's context is requeued without spending an attempt. Every deploy used to cost running jobs a retry, and dead-lettered those on their last one. `Shutdown` also waits for jobs claimed just before the stop.
 - **Bugfix:** a `DLQType` job whose own handler fails is dropped after its retries, with an ERROR log. It used to be wrapped in a new dead-letter job, endlessly. On `jobs/redis` a dead-letter job also gets its own retries now.
 - **Bugfix:** `jobs/sql.Migrate` takes an advisory lock on Postgres, so replicas booting together no longer fail with a duplicate-key error. It also accepts the driver names `WithDriver` does; `"pgx"` and `"postgresql"` created `TEXT` timestamp columns.
+- **Feature:** opt-in retention for finished jobs, which were kept for ever: `jobssql.WithRetention` and `Queue.Prune`, `jobsmaniflex.MountOptions.Retention` and `Pruner`, and `MaxLen` in the `jobs/redis` options.
 
 ## v0.19.0 (2026-12-25)
 

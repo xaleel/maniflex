@@ -291,3 +291,127 @@ func TestServer_StaleWorkerDoesNotPutTheJobBack(t *testing.T) {
 		})
 	}
 }
+
+// ── JOB-9: MaxLen ─────────────────────────────────────────────────────────────
+
+// Trimming keeps the last MaxLen entries but takes finished ones only: a job that
+// is waiting or running is kept however long the stream gets, for every group
+// reading it.
+func TestServer_MaxLenTrimsOnlyFinishedJobs(t *testing.T) {
+	ctx := context.Background()
+	q, client := serverQueue(t, Options{MaxLen: 5})
+	enqueue := func(n int) {
+		for range n {
+			if _, err := q.Enqueue(ctx, jobs.Job{Type: "t"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	trim := func(want int64, why string) {
+		t.Helper()
+		if err := q.trim(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if n := client.XLen(ctx, q.stream).Val(); n != want {
+			t.Fatalf("%d entries after trimming, want %d: %s", n, want, why)
+		}
+	}
+	take := func(n int) (out []jobs.Job) {
+		for len(out) < n {
+			got, err := q.Dequeue(ctx, n-len(out))
+			if err != nil || len(got) == 0 {
+				t.Fatalf("dequeue: %d jobs, %v", len(got), err)
+			}
+			out = append(out, got...)
+		}
+		return out
+	}
+	ack := func(js []jobs.Job) {
+		for _, j := range js {
+			if err := q.Ack(ctx, j.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	enqueue(20)
+	trim(20, "none has been delivered")
+	js := take(10)
+	trim(20, "the delivered ones are still running")
+	ack(js[1:])
+	trim(20, "the oldest is still running")
+	ack(js[:1])
+	trim(11, "the 10 waiting must stay, and the last finished one marks how far the group has read")
+	ack(take(10))
+	trim(5, "all are finished")
+
+	// A second group that has read nothing still needs every entry. Its name puts
+	// it last in the listing, so trimming has to look past the first group.
+	if err := client.XGroupCreate(ctx, q.stream, "zz-audit", "0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	enqueue(3)
+	ack(take(3))
+	trim(8, "another group has not read them")
+}
+
+// A backlog larger than one step is worked off in one call.
+func TestServer_MaxLenTrimsABacklog(t *testing.T) {
+	ctx := context.Background()
+	q, client := serverQueue(t, Options{MaxLen: 10})
+	pipe := client.Pipeline()
+	for range 2500 {
+		pipe.XAdd(ctx, &goredis.XAddArgs{Stream: q.stream, Values: map[string]any{"job": `{"ID":"x","Type":"t"}`}})
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.XGroupSetID(ctx, q.stream, q.group, "$").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.trim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := client.XLen(ctx, q.stream).Val(); n != 10 {
+		t.Errorf("%d entries left, want 10", n)
+	}
+}
+
+// The worker's own polling applies it; without MaxLen nothing is removed.
+func TestServer_DequeueTrimsOnlyWhenAsked(t *testing.T) {
+	ctx := context.Background()
+	for maxLen, want := range map[int64]int64{0: 6, 2: 2} {
+		q, client := serverQueue(t, Options{MaxLen: maxLen})
+		for range 6 {
+			if _, err := q.Enqueue(ctx, jobs.Job{Type: "t"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := New(client, Options{Stream: q.stream, ConsumerID: q.consumerID}).Dequeue(ctx, 6)
+		if err != nil || len(got) != 6 {
+			t.Fatalf("dequeued %d, %v", len(got), err)
+		}
+		if err := client.XAck(ctx, q.stream, q.group, ackIDs(t, client, q)...).Err(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := q.Dequeue(ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+		if n := client.XLen(ctx, q.stream).Val(); n != want {
+			t.Errorf("MaxLen %d: %d entries left, want %d", maxLen, n, want)
+		}
+	}
+}
+
+func ackIDs(t *testing.T, client *goredis.Client, q *Queue) (ids []string) {
+	t.Helper()
+	p, err := client.XPendingExt(context.Background(), &goredis.XPendingExtArgs{
+		Stream: q.stream, Group: q.group, Start: "-", End: "+", Count: 100}).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range p {
+		ids = append(ids, e.ID)
+	}
+	return ids
+}

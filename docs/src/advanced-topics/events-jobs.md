@@ -970,6 +970,21 @@ since a requeue spends no attempt; through the `Nack` fallback it becomes
 does. The row is written only after the queue write succeeds: if the requeue
 itself fails the job is still held, and `running` is then the truthful status.
 
+### Retention
+
+A finished job leaves a record behind, and by default nothing deletes it:
+
+| Where | Delete automatically | Delete when you choose |
+|---|---|---|
+| `jobs/sql` table | `jobssql.WithRetention(d)`, on the worker's queue | `queue.Prune(ctx, olderThan)` |
+| `job_statuses` | `jobsmaniflex.MountOptions{Retention: d}` | `sink.(jobsmaniflex.Pruner).Prune(ctx, olderThan)` |
+| `jobs/redis` stream | `redis.Options{MaxLen: n}` | — |
+
+Only finished jobs are deleted — succeeded, dead or cancelled — so allow enough
+time to look into the dead ones. On `jobs/redis` that means entries every consumer
+group is done with, so the stream can be longer than `MaxLen` while jobs wait.
+`jobs/inproc` keeps nothing.
+
 ### Cancellation
 
 When the inner queue implements `jobs.Cancellable` (both `jobs/inproc` and

@@ -58,6 +58,10 @@ type Queue struct {
 	consumerID     string
 	reclaimMinIdle time.Duration
 
+	maxLen   int64 // see Options.MaxLen
+	trimMu   sync.Mutex
+	nextTrim time.Time
+
 	// pending maps job.ID → pendingEntry so Ack/Nack/RenewLease can address the
 	// stream message. It is per-process and lost on crash — which is exactly why
 	// recovery cannot rely on it, and the reclaimer works off the Redis PEL.
@@ -90,6 +94,15 @@ type Options struct {
 	// than this is not reclaimed. Only a worker that has stopped renewing — one
 	// that crashed or hung — lets its jobs age past the threshold.
 	ReclaimMinIdle time.Duration
+	// MaxLen is about how many entries to keep on the stream. Default: 0, which
+	// keeps all of them. An entry stays on a Redis stream after its job is done, so
+	// without a limit the stream grows for ever.
+	//
+	// Only finished jobs are removed. One that is waiting or running is kept even
+	// if the stream is longer than MaxLen, and so is everything after it. Every
+	// consumer group on the stream counts, so a group nobody reads any more holds
+	// trimming back until it is deleted (XGROUP DESTROY).
+	MaxLen int64
 }
 
 // New creates a Queue backed by client. Call EnsureGroup before using it as a Source.
@@ -115,6 +128,7 @@ func New(client *goredis.Client, opts Options) *Queue {
 		group:          opts.Group,
 		consumerID:     opts.ConsumerID,
 		reclaimMinIdle: opts.ReclaimMinIdle,
+		maxLen:         opts.MaxLen,
 		pending:        make(map[string]pendingEntry),
 		promoterStop:   make(chan struct{}),
 	}
@@ -253,6 +267,8 @@ func (q *Queue) enqueueAt(ctx context.Context, j jobs.Job, at time.Time) (string
 // with the process (audit JB-3). The reclaim step recovers those via
 // XAUTOCLAIM once they have been idle past ReclaimMinIdle.
 func (q *Queue) Dequeue(ctx context.Context, n int) ([]jobs.Job, error) {
+	q.applyMaxLen(ctx)
+
 	// Reclaim first, so a crashed worker's backlog drains ahead of new work.
 	// A reclaim error is not fatal to the call: fall through and still service
 	// new messages rather than stalling the whole queue on a transient hiccup.

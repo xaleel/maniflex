@@ -179,6 +179,11 @@ type Queue struct {
 	// and racing replicas simply run it more often than one alone would.
 	reclaimMu   sync.Mutex
 	lastReclaim time.Time
+
+	// claims holds the attempt number each job was claimed with here, until this
+	// Queue finalises it. See held.
+	claimsMu sync.Mutex
+	claims   map[string]int
 }
 
 // New creates a Queue backed by db. The dialect is auto-detected from
@@ -197,6 +202,7 @@ func New(db *stdsql.DB, opts ...Option) *Queue {
 	return &Queue{
 		db: db, isPG: resolveIsPG(c.driver, db), table: c.table,
 		cipher: c.cipher, lease: c.lease, kp: c.kp, keyID: c.keyID,
+		claims: map[string]int{},
 	}
 }
 
@@ -389,6 +395,11 @@ func (q *Queue) Dequeue(ctx context.Context, n int) ([]jobs.Job, error) {
 			if len(poison) > 0 {
 				q.quarantine(ctx, poison)
 			}
+			q.claimsMu.Lock()
+			for _, j := range claimed {
+				q.claims[j.ID] = j.Attempts
+			}
+			q.claimsMu.Unlock()
 			return claimed, nil
 		}
 		if q.isGroupRunningViolation(err) {
@@ -634,14 +645,53 @@ func (q *Queue) isGroupRunningViolation(err error) bool {
 		(strings.Contains(msg, "unique") || strings.Contains(msg, "duplicate"))
 }
 
+// held returns the condition that matches the row of job id while this Queue's
+// claim on it stands. Every claim raises attempts, so the number identifies the
+// claim: once a lapsed lease has let another worker take the job, the condition
+// matches nothing. On the id alone, a worker that had lost its job overwrote the
+// row of the one running it, which put the job up for a third claim and broke
+// its GroupKey (audit JOB-5).
+//
+// A job this Queue did not claim is matched by id only: there is no claim to
+// compare. If this same Queue reclaims a job it had lost, the newer claim counts.
+func (q *Queue) held(p *sqlcore.PlaceholderBuilder, id string) (cond string, tracked bool) {
+	q.claimsMu.Lock()
+	attempts, tracked := q.claims[id]
+	q.claimsMu.Unlock()
+	cond = `"id"=` + p.Add(id)
+	if tracked {
+		cond += ` AND "status"='running' AND "attempts"=` + p.Add(attempts)
+	}
+	return cond, tracked
+}
+
+// finalise ends this Queue's hold on job id by applying set to its row. p holds
+// the arguments of set. It fails, changing nothing, if the hold was lost.
+func (q *Queue) finalise(ctx context.Context, id, set string, p *sqlcore.PlaceholderBuilder) error {
+	cond, tracked := q.held(p, id)
+	res, err := q.db.ExecContext(ctx, q.q(`UPDATE "job_queue" SET `+set+` WHERE `+cond), p.Args()...)
+	if err != nil {
+		return err // the hold stands, so the caller can try again
+	}
+	q.claimsMu.Lock()
+	delete(q.claims, id)
+	q.claimsMu.Unlock()
+	return q.checkHeld(res, tracked, id)
+}
+
+func (q *Queue) checkHeld(res stdsql.Result, tracked bool, id string) error {
+	if n, err := res.RowsAffected(); tracked && err == nil && n == 0 {
+		return fmt.Errorf("jobs/sql: the lease on job %s was lost, so its row was left alone; "+
+			"the job was returned to the queue and may be running elsewhere", id)
+	}
+	return nil
+}
+
 func (q *Queue) Ack(ctx context.Context, id string) error {
 	p := q.newPH()
 	now := ts(time.Now())
-	_, err := q.db.ExecContext(ctx, q.q(fmt.Sprintf(
-		`UPDATE "job_queue" SET "status"='succeeded',"completed_at"=%s,"updated_at"=%s WHERE "id"=%s`,
-		p.Add(now), p.Add(now), p.Add(id),
-	)), p.Args()...)
-	return err
+	return q.finalise(ctx, id, fmt.Sprintf(
+		`"status"='succeeded',"completed_at"=%s,"updated_at"=%s`, p.Add(now), p.Add(now)), p)
 }
 
 func (q *Queue) Nack(ctx context.Context, id string, jobErr error, delay time.Duration) error {
@@ -666,18 +716,13 @@ func (q *Queue) Nack(ctx context.Context, id string, jobErr error, delay time.Du
 	p = q.newPH()
 	now := ts(time.Now())
 	if attempts >= maxRetry {
-		_, err := q.db.ExecContext(ctx, q.q(fmt.Sprintf(
-			`UPDATE "job_queue" SET "status"='dead',"last_error"=%s,"updated_at"=%s WHERE "id"=%s`,
-			p.Add(errMsg), p.Add(now), p.Add(id),
-		)), p.Args()...)
-		return err
+		return q.finalise(ctx, id, fmt.Sprintf(
+			`"status"='dead',"last_error"=%s,"updated_at"=%s`, p.Add(errMsg), p.Add(now)), p)
 	}
 	nb := ts(time.Now().Add(delay))
-	_, err := q.db.ExecContext(ctx, q.q(fmt.Sprintf(
-		`UPDATE "job_queue" SET "status"='failed',"last_error"=%s,"not_before"=%s,"lease_until"=NULL,"updated_at"=%s WHERE "id"=%s`,
-		p.Add(errMsg), p.Add(nb), p.Add(now), p.Add(id),
-	)), p.Args()...)
-	return err
+	return q.finalise(ctx, id, fmt.Sprintf(
+		`"status"='failed',"last_error"=%s,"not_before"=%s,"lease_until"=NULL,"updated_at"=%s`,
+		p.Add(errMsg), p.Add(nb), p.Add(now)), p)
 }
 
 // Requeue returns j to the queue without spending a retry attempt: it rewrites
@@ -696,10 +741,9 @@ func (q *Queue) Requeue(ctx context.Context, j jobs.Job, delay time.Duration) er
 	p := q.newPH()
 	now := ts(time.Now())
 	nb := ts(time.Now().Add(delay))
-	_, err = q.db.ExecContext(ctx, q.q(fmt.Sprintf(
-		`UPDATE "job_queue" SET "status"='enqueued',"attempts"=%s,"headers"=%s,"not_before"=%s,"lease_until"=NULL,"updated_at"=%s WHERE "id"=%s`,
-		p.Add(j.Attempts), p.Add(headers), p.Add(nb), p.Add(now), p.Add(j.ID),
-	)), p.Args()...)
+	err = q.finalise(ctx, j.ID, fmt.Sprintf(
+		`"status"='enqueued',"attempts"=%s,"headers"=%s,"not_before"=%s,"lease_until"=NULL,"updated_at"=%s`,
+		p.Add(j.Attempts), p.Add(headers), p.Add(nb), p.Add(now)), p)
 	if err != nil {
 		return fmt.Errorf("jobs/sql: requeue: %w", err)
 	}
@@ -713,11 +757,8 @@ func (q *Queue) Dead(ctx context.Context, id string, jobErr error) error {
 	}
 	p := q.newPH()
 	now := ts(time.Now())
-	_, err := q.db.ExecContext(ctx, q.q(fmt.Sprintf(
-		`UPDATE "job_queue" SET "status"='dead',"last_error"=%s,"updated_at"=%s WHERE "id"=%s`,
-		p.Add(errMsg), p.Add(now), p.Add(id),
-	)), p.Args()...)
-	return err
+	return q.finalise(ctx, id, fmt.Sprintf(
+		`"status"='dead',"last_error"=%s,"updated_at"=%s`, p.Add(errMsg), p.Add(now)), p)
 }
 
 // ── LeaseRenewer ──────────────────────────────────────────────────────────────
@@ -741,11 +782,15 @@ func (q *Queue) RenewLease(ctx context.Context, id string, d time.Duration) erro
 	if q.isPG {
 		maxFn = "GREATEST"
 	}
-	_, err := q.db.ExecContext(ctx, q.q(fmt.Sprintf(
-		`UPDATE "job_queue" SET "lease_until"=%s(COALESCE("lease_until", %s), %s),"updated_at"=%s WHERE "id"=%s AND "status"='running'`,
-		maxFn, p.Add(until), p.Add(until), p.Add(nowStr), p.Add(id),
-	)), p.Args()...)
-	return err
+	set := fmt.Sprintf(`"lease_until"=%s(COALESCE("lease_until", %s), %s),"updated_at"=%s`,
+		maxFn, p.Add(until), p.Add(until), p.Add(nowStr))
+	cond, tracked := q.held(p, id)
+	res, err := q.db.ExecContext(ctx,
+		q.q(`UPDATE "job_queue" SET `+set+` WHERE `+cond+` AND "status"='running'`), p.Args()...)
+	if err != nil {
+		return err
+	}
+	return q.checkHeld(res, tracked, id)
 }
 
 // ── Cancellable ───────────────────────────────────────────────────────────────

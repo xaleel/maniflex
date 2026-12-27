@@ -9,6 +9,8 @@
 - **Bugfix:** `jobs/redis` counts a delivery lost to a crashed worker as an attempt. A job that killed its worker was redelivered every `ReclaimMinIdle` for ever; at `MaxRetry` it now goes to `<stream>:dead`.
 - **Bugfix:** `jobs/redis` puts a retried or requeued job back and acknowledges it in one step. A Redis error between the two lost the job.
 - **Bugfix:** a `jobs/sql` worker whose lease lapsed can no longer overwrite a job another worker has since claimed, which let it run a third time and broke its `GroupKey`. Its `Ack`, `Nack`, `Dead`, `Requeue` and `RenewLease` return an error instead.
+- **Feature:** `jobs.Worker.Stop()` stops taking jobs and lets running handlers finish; call `Shutdown` after it.
+- **Bugfix (behaviour change):** a job interrupted by cancelling the worker's context is requeued without spending an attempt. Every deploy used to cost running jobs a retry, and dead-lettered those on their last one. `Shutdown` also waits for jobs claimed just before the stop.
 
 ## v0.19.0 (2026-12-25)
 

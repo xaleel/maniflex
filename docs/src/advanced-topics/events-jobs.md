@@ -782,10 +782,20 @@ w, err := jobs.NewWorker(jobs.WorkerConfig{
 ctx, cancel := context.WithCancel(context.Background())
 go w.Run(ctx)
 
-// On shutdown:
-cancel()
-w.Shutdown(shutdownCtx)
+// On shutdown: take no new jobs, and let the running ones finish.
+w.Stop()
+if err := w.Shutdown(shutdownCtx); err != nil {
+    cancel() // out of time: interrupt what is still running...
+    w.Shutdown(graceCtx) // ...and give it a moment to be returned to the queue
+}
 ```
+
+`Stop` leaves running handlers alone. Calling `cancel()` instead interrupts them
+at once through their context. A handler that then returns that cancellation
+(`ctx.Err()`, wrapped or not) has not failed: the job goes back to the queue
+without spending an attempt. A handler that returns any other error is retried
+or dead-lettered as usual. This needs a source that implements `jobs.Requeuer`,
+as all the bundled ones do; with any other, an interruption counts as a failure.
 
 > **Cancelling the run context does not orphan a finished job.** When you
 > `cancel()` to stop the worker, a handler already running is interrupted

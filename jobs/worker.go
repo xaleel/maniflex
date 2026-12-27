@@ -3,9 +3,11 @@ package jobs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -40,8 +42,7 @@ type WorkerConfig struct {
 	// Defaults to 30s.
 	LeaseRenew time.Duration
 
-	// ShutdownWait is the maximum duration Shutdown() waits for in-flight
-	// handlers to complete. Defaults to 30s.
+	// ShutdownWait is not applied: Shutdown is bounded by the context passed to it.
 	ShutdownWait time.Duration
 
 	// EmptyQueueBackoff is how long the worker waits after Dequeue returns
@@ -102,6 +103,18 @@ type Worker struct {
 	cfg WorkerConfig
 	sem chan struct{}
 	wg  sync.WaitGroup
+
+	stopOnce sync.Once
+	stopped  chan struct{} // closed by Stop
+
+	runsMu sync.Mutex
+	runs   []*activeRun
+}
+
+// activeRun is one call of Run that has not returned.
+type activeRun struct {
+	ctx  context.Context
+	done chan struct{}
 }
 
 // NewWorker validates cfg and returns a ready Worker.
@@ -139,11 +152,25 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	return &Worker{
 		cfg: cfg,
 		sem: make(chan struct{}, cfg.Concurrency),
+
+		stopped: make(chan struct{}),
 	}, nil
 }
 
-// Run starts the dequeue-dispatch loop. It blocks until ctx is cancelled, then
-// returns nil. Use Shutdown to drain in-flight handlers after cancellation.
+// Stop makes Run return without starting another job. Unlike cancelling Run's
+// context it does not interrupt the handlers already running; follow it with
+// Shutdown to wait for them. A stopped Worker cannot be started again.
+func (w *Worker) Stop() {
+	w.stopOnce.Do(func() { close(w.stopped) })
+}
+
+// Run starts the dequeue-dispatch loop. It blocks until ctx is cancelled or Stop
+// is called, then returns nil. Use Shutdown afterwards to wait for the handlers
+// still running.
+//
+// Handlers run on ctx, so cancelling it interrupts them. A job whose handler
+// then returns the cancellation goes back to the queue without spending an
+// attempt, if the Source implements Requeuer.
 //
 // Loop shape:
 //   - All slots busy: wait on the semaphore (no polling).
@@ -157,10 +184,38 @@ func (w *Worker) Run(ctx context.Context) error {
 	blockingSrc, _ := w.cfg.Source.(BlockingSource)
 	emptyBackoff := w.cfg.EmptyQueueBackoff
 
+	run := &activeRun{ctx: ctx, done: make(chan struct{})}
+	w.runsMu.Lock()
+	w.runs = append(w.runs, run)
+	w.runsMu.Unlock()
+	defer func() {
+		w.runsMu.Lock()
+		w.runs = slices.DeleteFunc(w.runs, func(r *activeRun) bool { return r == run })
+		w.runsMu.Unlock()
+		close(run.done)
+	}()
+
+	// Stop has to wake a blocking dequeue, which may otherwise sleep for the
+	// whole backoff. A plain Dequeue is left to finish: it may already have
+	// claimed jobs, which are then run.
+	blockCtx, cancelBlock := context.WithCancel(ctx)
+	defer cancelBlock()
+	if blockingSrc != nil {
+		go func() {
+			select {
+			case <-w.stopped:
+				cancelBlock()
+			case <-blockCtx.Done():
+			}
+		}()
+	}
+
 	for {
 		// Check for shutdown before attempting a dequeue.
 		select {
 		case <-ctx.Done():
+			return nil
+		case <-w.stopped:
 			return nil
 		default:
 		}
@@ -174,6 +229,8 @@ func (w *Worker) Run(ctx context.Context) error {
 			select {
 			case <-ctx.Done():
 				return nil
+			case <-w.stopped:
+				return nil
 			case w.sem <- struct{}{}:
 				<-w.sem
 			}
@@ -186,17 +243,19 @@ func (w *Worker) Run(ctx context.Context) error {
 		// the path where polling cost matters most. While jobs are running we
 		// stick with non-blocking so the loop can react to slot churn quickly.
 		if blockingSrc != nil && len(w.sem) == 0 {
-			jobs, err = blockingSrc.DequeueBlocking(ctx, free, emptyBackoff)
+			jobs, err = blockingSrc.DequeueBlocking(blockCtx, free, emptyBackoff)
 		} else {
 			jobs, err = w.cfg.Source.Dequeue(ctx, free)
 		}
 		if err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || w.isStopped() {
 				return nil
 			}
 			w.cfg.Logger.Error("[jobs] dequeue error", slog.String("error", err.Error()))
 			select {
 			case <-ctx.Done():
+				return nil
+			case <-w.stopped:
 				return nil
 			case <-time.After(time.Second):
 			}
@@ -206,6 +265,8 @@ func (w *Worker) Run(ctx context.Context) error {
 		if len(jobs) == 0 {
 			select {
 			case <-ctx.Done():
+				return nil
+			case <-w.stopped:
 				return nil
 			case <-time.After(emptyBackoff):
 			}
@@ -234,11 +295,40 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 }
 
+func (w *Worker) isStopped() bool {
+	select {
+	case <-w.stopped:
+		return true
+	default:
+		return false
+	}
+}
+
+// ending returns the calls of Run that have been told to return but have not yet.
+func (w *Worker) ending() []*activeRun {
+	w.runsMu.Lock()
+	defer w.runsMu.Unlock()
+	var out []*activeRun
+	for _, r := range w.runs {
+		if w.isStopped() || r.ctx.Err() != nil {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // Shutdown waits for all in-flight handlers to complete, bounded by the
 // deadline on ctx. Returns an error if the deadline is exceeded.
+//
+// Call Stop, or cancel Run's context, first: Shutdown does not stop Run.
 func (w *Worker) Shutdown(ctx context.Context) error {
+	ending := w.ending()
 	done := make(chan struct{})
 	go func() {
+		// Run may be about to start jobs it has just claimed.
+		for _, r := range ending {
+			<-r.done
+		}
 		w.wg.Wait()
 		close(done)
 	}()
@@ -300,6 +390,9 @@ func (w *Worker) handle(ctx context.Context, j Job) {
 	termCtx, termCancel := w.terminalContext(ctx)
 	defer termCancel()
 
+	if err != nil && w.requeueInterrupted(ctx, termCtx, j, err, logger) {
+		return
+	}
 	if err != nil {
 		logger.Warn("[jobs] handler failed",
 			slog.String("error", err.Error()),
@@ -349,6 +442,36 @@ const terminalWriteTimeout = 30 * time.Second
 // the call site in handle for why (audit JB-5).
 func (w *Worker) terminalContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), terminalWriteTimeout)
+}
+
+// interruptedRequeueDelay keeps a job given back by a stopping worker from being
+// claimed before its status row has followed it.
+const interruptedRequeueDelay = time.Second
+
+// requeueInterrupted returns j to the queue if err is the cancellation of the
+// run context, and reports whether it dealt with the job. The handler did not
+// fail, so the attempt is not spent: charging it cost every job in flight a retry
+// per deploy, and dead-lettered those on their last one (audit JOB-6).
+//
+// A Source without Requeuer cannot return an attempt, so there the interruption
+// still counts as a failure.
+func (w *Worker) requeueInterrupted(runCtx, termCtx context.Context, j Job, err error, logger *slog.Logger) bool {
+	rq, ok := w.cfg.Source.(Requeuer)
+	if !ok || runCtx.Err() == nil || !errors.Is(err, runCtx.Err()) {
+		return false
+	}
+	if j.Attempts > 0 {
+		j.Attempts--
+	}
+	if rqErr := rq.Requeue(termCtx, j, interruptedRequeueDelay); rqErr != nil {
+		logger.Error("[jobs] requeue of interrupted job failed", slog.String("error", rqErr.Error()))
+		return true // still held by the queue, whose lease will release it
+	}
+	logger.Info("[jobs] job interrupted by shutdown, returned to the queue")
+	w.transition(termCtx, j, StatusRunning, StatusEnqueued, StatusInfo{
+		Attempt: j.Attempts, JobType: j.Type, ActorID: j.ActorID, TenantID: j.TenantID,
+	})
+	return true
 }
 
 // requeueUnhandled handles a job whose type this worker has no handler for. It

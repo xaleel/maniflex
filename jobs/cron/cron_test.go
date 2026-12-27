@@ -1,10 +1,12 @@
 package cron
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -388,3 +390,34 @@ var (
 	_ Locker     = (*memLocker)(nil)
 	_ Locker     = (*denyLocker)(nil)
 )
+
+// ── invalid intervals (audit JOB-11) ──────────────────────────────────────────
+
+// Every's zero value used to reach time.NewTicker, which panics, in a goroutine
+// nothing recovers: one forgotten field took the whole process down at Start.
+func TestScheduler_InvalidIntervalIsReportedAndSkipped(t *testing.T) {
+	for _, every := range []time.Duration{0, -time.Second} {
+		q := &recordQueue{}
+		var log bytes.Buffer
+		s := New(q, slog.New(slog.NewTextHandler(&log, nil)))
+		if err := s.Add(Entry{Every: every, Job: jobs.Job{Type: "broken"}}); err == nil || !strings.Contains(err.Error(), "broken") {
+			t.Errorf("Add with Every %v = %v, want an error naming the job", every, err)
+		}
+		if err := s.Add(Entry{Every: 5 * time.Millisecond, Job: jobs.Job{Type: "fine"}}); err != nil {
+			t.Errorf("Add of a valid entry: %v", err)
+		}
+		// Callers written before Add returned an error see it here.
+		s.Start(context.Background())
+		deadline := time.Now().Add(3 * time.Second)
+		for q.count() == 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		s.Stop()
+		if q.count() == 0 {
+			t.Error("the valid entry never fired")
+		}
+		if got := log.String(); !strings.Contains(got, "level=ERROR") || !strings.Contains(got, "broken") {
+			t.Errorf("Start logged %q, want an ERROR naming the skipped job", got)
+		}
+	}
+}

@@ -1030,6 +1030,7 @@ Schedules are fixed **intervals** (`Every`), not cron expressions:
 
 ```go
 import (
+    "log"
     "time"
 
     "github.com/xaleel/maniflex/jobs"
@@ -1037,10 +1038,12 @@ import (
 )
 
 cr := cron.New(queue, nil) // nil logger → slog.Default()
-cr.Add(cron.Entry{
+if err := cr.Add(cron.Entry{
     Every: 24 * time.Hour,
     Job:   jobs.Job{Type: "daily_report"},
-})
+}); err != nil {
+    log.Fatal(err) // Every is missing or negative
+}
 cr.Start(ctx) // returns immediately; cr.Stop() halts the tickers
 ```
 

@@ -25,7 +25,7 @@ import (
 
 // Entry describes a recurring job schedule.
 type Entry struct {
-	// Every is the interval between firings.
+	// Every is the interval between firings. It must be positive.
 	Every time.Duration
 	// Job is the template submitted on each firing. ID is auto-assigned.
 	Job jobs.Job
@@ -89,9 +89,25 @@ func New(queue jobs.Queue, logger *slog.Logger, opts ...Option) *Scheduler {
 	return s
 }
 
-// Add registers a recurring entry. Must be called before Start.
-func (s *Scheduler) Add(e Entry) {
+// Add registers a recurring entry. Must be called before Start. It returns an
+// error if e.Every is not positive; Start skips such an entry and logs it.
+func (s *Scheduler) Add(e Entry) error {
 	s.entries = append(s.entries, e)
+	return e.validate()
+}
+
+func (e Entry) validate() error {
+	if e.Every <= 0 {
+		return fmt.Errorf("jobs/cron: entry %q: Every must be positive, got %v", e.label(), e.Every)
+	}
+	return nil
+}
+
+func (e Entry) label() string {
+	if e.Name != "" {
+		return e.Name
+	}
+	return e.Job.Type
 }
 
 // Start launches one ticker goroutine per entry. It returns immediately;
@@ -115,6 +131,10 @@ func (s *Scheduler) Start(ctx context.Context) {
 
 	for _, e := range s.entries {
 		e := e // capture
+		if err := e.validate(); err != nil {
+			s.logger.Error("[cron] entry skipped, it will never fire", slog.String("error", err.Error()))
+			continue
+		}
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
@@ -198,9 +218,5 @@ func (s *Scheduler) claim(ctx context.Context, e Entry, t time.Time) bool {
 // :03 and another at :47 would never contend for the same key and the Locker
 // would be decorative.
 func fireKey(e Entry, t time.Time) string {
-	name := e.Name
-	if name == "" {
-		name = e.Job.Type
-	}
-	return fmt.Sprintf("cron|%s|%s|%d", name, e.Every, t.Truncate(e.Every).Unix())
+	return fmt.Sprintf("cron|%s|%s|%d", e.label(), e.Every, t.Truncate(e.Every).Unix())
 }

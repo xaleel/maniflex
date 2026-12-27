@@ -68,6 +68,9 @@ type Queue struct {
 	pendingMu sync.Mutex
 	pending   map[string]pendingEntry
 
+	failuresMu sync.Mutex
+	failures   map[string]time.Time // when each kind was last logged
+
 	promoterOnce sync.Once
 	promoterStop chan struct{}
 }
@@ -277,11 +280,14 @@ func (q *Queue) Dequeue(ctx context.Context, n int) ([]jobs.Job, error) {
 	}
 
 	streams, err := q.ops.ReadGroup(ctx, q.stream, q.group, q.consumerID, int64(n), defaultBlockDuration)
-	if err != nil {
-		if err == goredis.Nil || isNoGroup(err) {
-			return nil, nil
+	if err != nil && isNoGroup(err) {
+		if err := q.restoreGroup(ctx); err != nil {
+			return nil, err
 		}
-		if ctx.Err() != nil {
+		streams, err = q.ops.ReadGroup(ctx, q.stream, q.group, q.consumerID, int64(n), defaultBlockDuration)
+	}
+	if err != nil {
+		if err == goredis.Nil || ctx.Err() != nil {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("jobs/redis: xreadgroup: %w", err)
@@ -302,7 +308,11 @@ func (q *Queue) Dequeue(ctx context.Context, n int) ([]jobs.Job, error) {
 func (q *Queue) reclaim(ctx context.Context, n int) []jobs.Job {
 	msgs, _, err := q.ops.AutoClaim(ctx, q.stream, q.group, q.consumerID, q.reclaimMinIdle, "0-0", int64(n))
 	if err != nil {
-		return nil // transient; the next Dequeue tries again
+		// The next Dequeue tries again. A missing group is dealt with by the read.
+		if !isNoGroup(err) {
+			q.logFailure(ctx, "reclaiming jobs of crashed workers failed", err)
+		}
+		return nil
 	}
 	if len(msgs) == 0 {
 		return nil
@@ -525,12 +535,49 @@ func (q *Queue) promoteLoop(ctx context.Context) {
 }
 
 func (q *Queue) promoteDue(ctx context.Context) {
-	// Best-effort: the move is atomic server-side (see promoteOps), so a transient
-	// failure cannot half-move a job — it just leaves the due members in the
-	// delayed set for the next tick to promote. There is no logger on this path
-	// (the package convention), and a failed promote is self-healing, so the error
-	// is intentionally not surfaced.
-	_, _ = q.promoter.PromoteDue(ctx, q.delayed, q.stream, time.Now().UnixMilli(), promoteBatch)
+	// The move is atomic server-side (see promoteOps), so a failure cannot half-move
+	// a job: the due members stay in the delayed set for the next tick.
+	if _, err := q.promoter.PromoteDue(ctx, q.delayed, q.stream, time.Now().UnixMilli(), promoteBatch); err != nil {
+		q.logFailure(ctx, "moving due delayed jobs to the stream failed, they are not running", err)
+	}
+}
+
+// restoreGroup creates the consumer group a read found missing: EnsureGroup was
+// not called, or the stream was deleted or lost in a failover. The group starts at
+// the beginning of the stream, so it gets the jobs enqueued in the meantime.
+func (q *Queue) restoreGroup(ctx context.Context) error {
+	if err := q.EnsureGroup(ctx); err != nil {
+		return err
+	}
+	slog.Default().Warn("jobs/redis: the consumer group was missing and has been created",
+		slog.String("stream", q.stream), slog.String("group", q.group))
+	return nil
+}
+
+// failureLogInterval is how often one kind of background failure is logged.
+const failureLogInterval = time.Minute
+
+// logFailure logs a failure that the caller retries by itself on its next tick or
+// poll. It used to be discarded, so a permission or wrong-type error stopped jobs
+// for good while the queue looked idle (audit JOB-13).
+func (q *Queue) logFailure(ctx context.Context, what string, err error) {
+	if ctx.Err() != nil {
+		return // shutting down
+	}
+	q.failuresMu.Lock()
+	last, seen := q.failures[what]
+	due := !seen || time.Since(last) >= failureLogInterval
+	if due {
+		if q.failures == nil {
+			q.failures = map[string]time.Time{}
+		}
+		q.failures[what] = time.Now()
+	}
+	q.failuresMu.Unlock()
+	if due {
+		slog.Default().Warn("jobs/redis: "+what,
+			slog.String("stream", q.stream), slog.String("error", err.Error()))
+	}
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────

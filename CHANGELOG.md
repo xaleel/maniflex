@@ -17,6 +17,7 @@
 - **Bugfix:** a row whose `scheduled` action fails no longer blocks every other due row of its model, on every tick. After a failed batch the rows are applied one at a time, and `Report.Errors` names those that failed.
 - **Bugfix (API change):** `jobs/cron` no longer crashes the process at `Start` when an entry's `Every` is zero or negative. `Scheduler.Add` now returns an error, and `Start` logs and skips the entry.
 - **Bugfix:** `jobs/sql` measures leases by the database's clock on Postgres. A replica whose clock ran ahead took over jobs its peers were still running.
+- **Bugfix:** `jobs/redis` creates its consumer group if it is missing, instead of looking idle for ever, and logs failures to promote delayed jobs or reclaim crashed ones. `jobs/sql` logs a failed reclaim.
 
 ## v0.19.0 (2026-12-25)
 

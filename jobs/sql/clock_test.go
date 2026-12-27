@@ -20,6 +20,7 @@ import (
 type skewedDB struct {
 	ahead    time.Duration
 	clockErr error
+	execErr  error // what every write fails with
 
 	mu    sync.Mutex
 	asked int                            // times the clock was read
@@ -43,6 +44,9 @@ func (skewedConn) Begin() (driver.Tx, error)           { return nil, errors.New(
 
 func (c skewedConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	c.db.record(query, args)
+	if c.db.execErr != nil {
+		return nil, c.db.execErr
+	}
 	return driver.RowsAffected(1), nil
 }
 

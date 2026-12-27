@@ -489,7 +489,10 @@ WHERE "status" = 'running' AND ("lease_until" IS NULL OR "lease_until" < %[4]s)`
 	// running row with no lease would otherwise be exactly the stuck row this
 	// function exists to free, and it matches how the claim predicate already
 	// reads the column.
-	_, _ = q.db.ExecContext(ctx, q.q(query), p.Args()...)
+	if _, err := q.db.ExecContext(ctx, q.q(query), p.Args()...); err != nil && ctx.Err() == nil {
+		slog.Default().Warn("jobs/sql: reclaiming jobs of crashed workers failed",
+			slog.String("table", q.table), slog.String("error", err.Error()))
+	}
 }
 
 // shouldReclaim rate-limits the sweep to roughly a tenth of the lease, and

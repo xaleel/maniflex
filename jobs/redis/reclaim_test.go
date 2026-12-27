@@ -49,7 +49,10 @@ type fakeOps struct {
 	readCalls  int
 	renewed    map[string]int // id → times its idle was reset via Claim
 	dead       []map[string]any
-	deadErr    error    // when set, AddDead fails with it
+	deadErr    error // when set, AddDead fails with it
+	ensureErr  error // when set, the call of that name fails with it
+	readErr    error
+	claimErr   error
 	giveErr    error    // when set, GiveBack fails with it
 	given      []string // jobs stored by GiveBack
 	countErr   error    // when set, DeliveryCounts fails with it
@@ -58,6 +61,9 @@ type fakeOps struct {
 func newFakeOps() *fakeOps { return &fakeOps{renewed: map[string]int{}} }
 
 func (f *fakeOps) EnsureGroup(context.Context, string, string) error {
+	if f.ensureErr != nil {
+		return f.ensureErr
+	}
 	f.mu.Lock()
 	f.ensured = true
 	f.mu.Unlock()
@@ -65,6 +71,9 @@ func (f *fakeOps) EnsureGroup(context.Context, string, string) error {
 }
 
 func (f *fakeOps) ReadGroup(_ context.Context, _, _, _ string, count int64, _ time.Duration) ([]goredis.XStream, error) {
+	if f.readErr != nil {
+		return nil, f.readErr
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.readCalls++
@@ -83,6 +92,9 @@ func (f *fakeOps) ReadGroup(_ context.Context, _, _, _ string, count int64, _ ti
 }
 
 func (f *fakeOps) AutoClaim(_ context.Context, _, _, _ string, minIdle time.Duration, _ string, count int64) ([]goredis.XMessage, string, error) {
+	if f.claimErr != nil {
+		return nil, "", f.claimErr
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.claimCalls++

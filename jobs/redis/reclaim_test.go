@@ -18,6 +18,7 @@ package redis
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -46,6 +47,8 @@ type fakeOps struct {
 	claimCalls int
 	readCalls  int
 	renewed    map[string]int // id → times its idle was reset via Claim
+	dead       []map[string]any
+	deadErr    error // when set, AddDead fails with it
 }
 
 func newFakeOps() *fakeOps { return &fakeOps{renewed: map[string]int{}} }
@@ -101,6 +104,16 @@ func (f *fakeOps) Ack(_ context.Context, _, _, id string) error {
 			e.acked = true
 		}
 	}
+	return nil
+}
+
+func (f *fakeOps) AddDead(_ context.Context, _ string, values map[string]any) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.deadErr != nil {
+		return f.deadErr
+	}
+	f.dead = append(f.dead, values)
 	return nil
 }
 
@@ -261,7 +274,40 @@ func TestReclaim_RenewLeaseKeepsALiveJobFromBeingReclaimed(t *testing.T) {
 	}
 }
 
-// A reclaimed message that will not decode must be acked and dropped, not
+// While the dead stream cannot take an undecodable entry, the entry must stay
+// pending: acking it then would delete the only copy.
+func TestReclaim_MalformedMessageStaysUntilItIsStored(t *testing.T) {
+	ops := newFakeOps()
+	ops.deadErr = errors.New("redis is full")
+	ops.pel = []*fakeEntry{{id: "1-1", payload: "{not json", idle: time.Minute}}
+	q := queueWith(ops, time.Millisecond)
+
+	if got, err := q.Dequeue(context.Background(), 10); err != nil || len(got) != 0 {
+		t.Fatalf("dequeued %v (err %v), want nothing", got, err)
+	}
+	if ops.pendingUnacked() != 1 {
+		t.Error("the entry was acked although no copy of it was stored")
+	}
+}
+
+// Jobs queued before Backoff could be read back are already in this form, so
+// they must decode; a policy nobody can rebuild costs the schedule, not the job.
+func TestDecodeJob_EntriesWrittenByEarlierVersions(t *testing.T) {
+	for raw, want := range map[string]jobs.BackoffPolicy{
+		`{"ID":"a","Backoff":{"Delay":1000}}`:       jobs.FixedBackoff{Delay: 1000},
+		`{"ID":"a","Backoff":{"Base":10,"Max":20}}`: jobs.ExponentialBackoff{Base: 10, Max: 20},
+		`{"ID":"a","Backoff":{"Step":5}}`:           nil,
+		`{"ID":"a","Backoff":null}`:                 nil,
+		`{"ID":"a"}`:                                nil,
+	} {
+		j, err := decodeJob(raw)
+		if err != nil || j.ID != "a" || j.Backoff != want {
+			t.Errorf("decodeJob(%s) = %+v, %v; want job a with Backoff %#v", raw, j, err, want)
+		}
+	}
+}
+
+// A reclaimed message that will not decode must be moved aside and acked, not
 // retried forever — a retry decodes the same bytes and fails identically.
 func TestReclaim_MalformedMessageIsAckedAndSkipped(t *testing.T) {
 	ops := newFakeOps()

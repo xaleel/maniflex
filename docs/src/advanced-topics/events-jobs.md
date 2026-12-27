@@ -629,6 +629,11 @@ adapters is a one-line change.
 > workers sharing one ID are a single consumer to Redis and share one pending
 > list, which defeats per-worker recovery.
 
+> **A `jobs/redis` entry that will not decode is kept.** It is moved to the
+> `<stream>:dead` stream with its bytes (`job`), the reason (`error`) and its
+> original `message_id`, and logged at ERROR. That stream is trimmed to roughly
+> the latest 10,000 entries.
+
 > **Delayed jobs are promoted once, even with many replicas.** A job enqueued
 > with `NotBefore`/`EnqueueAt` waits in a sorted set until due, then the promoter
 > moves it to the stream. Every replica runs a promoter, but the move is a single
@@ -929,6 +934,10 @@ mean *no delay at all*, so a literal that set only `Max` silently retried in a
 tight loop; use `jobs.FixedBackoff{}` if that is what you want. Delays are
 clamped rather than allowed to wrap, so a long `MaxRetry` with a coarse `Base`
 cannot produce a negative delay and an immediate re-run.
+
+`jobs/sql` and `jobs/redis` store the policy with the job, so there it must be a
+`FixedBackoff` or an `ExponentialBackoff`; `Enqueue` returns an error for a
+policy type of your own. `jobs/inproc` accepts any.
 
 **Jobs of an unhandled type.** A worker that dequeues a job whose `Type` it has
 no handler for does not fail or drop it — a type-restricted worker sharing a

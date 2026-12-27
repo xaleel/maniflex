@@ -34,6 +34,10 @@ type streamOps interface {
 	// Ack marks a message processed, removing it from the pending list.
 	Ack(ctx context.Context, stream, group, id string) error
 
+	// AddDead appends an entry that could not be decoded to the dead stream,
+	// which is trimmed to about deadStreamMaxLen.
+	AddDead(ctx context.Context, stream string, values map[string]any) error
+
 	// Claim resets the idle clock of the given pending messages by re-claiming
 	// them to consumer with a zero min-idle. It is how a live worker renews its
 	// hold on a long-running job so the reclaimer does not mistake it for
@@ -75,6 +79,12 @@ func (r redisStreamOps) AutoClaim(ctx context.Context, stream, group, consumer s
 
 func (r redisStreamOps) Ack(ctx context.Context, stream, group, id string) error {
 	return r.client.XAck(ctx, stream, group, id).Err()
+}
+
+func (r redisStreamOps) AddDead(ctx context.Context, stream string, values map[string]any) error {
+	return r.client.XAdd(ctx, &goredis.XAddArgs{
+		Stream: stream, MaxLen: deadStreamMaxLen, Approx: true, Values: values,
+	}).Err()
 }
 
 func (r redisStreamOps) Claim(ctx context.Context, stream, group, consumer string, ids []string) ([]string, error) {

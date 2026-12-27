@@ -52,6 +52,8 @@ type Job struct {
 	MaxRetry int
 
 	// Backoff controls the delay between retries. nil uses ExponentialBackoff{1s, 5m}.
+	// jobs/sql and jobs/redis store it with the job, so there it must be a
+	// FixedBackoff or an ExponentialBackoff; Enqueue refuses any other type.
 	Backoff BackoffPolicy
 
 	// Priority is a hint to the adapter; higher values run first.

@@ -18,7 +18,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"sync"
 	"time"
@@ -33,6 +35,8 @@ const (
 	defaultGroup          = "workers"
 	defaultBlockDuration  = 200 * time.Millisecond
 	delayedSetSuffix      = ":delayed"
+	deadStreamSuffix      = ":dead"
+	deadStreamMaxLen      = 10_000 // undecodable entries kept, approximately
 	promoterInterval      = 500 * time.Millisecond
 	promoteBatch          = 100 // max delayed members promoted per tick
 	defaultReclaimMinIdle = 5 * time.Minute
@@ -168,6 +172,13 @@ func (q *Queue) EnqueueAt(ctx context.Context, j jobs.Job, at time.Time) (string
 }
 
 func (q *Queue) EnqueueBatch(ctx context.Context, js []jobs.Job) ([]string, error) {
+	// Checked up front so that a job that can never be stored does not leave the
+	// ones before it enqueued.
+	for _, j := range js {
+		if _, err := storableBackoff(j.Backoff); err != nil {
+			return nil, err
+		}
+	}
 	ids := make([]string, len(js))
 	for i, j := range js {
 		id, err := q.Enqueue(ctx, j)
@@ -186,6 +197,11 @@ func (q *Queue) enqueueAt(ctx context.Context, j jobs.Job, at time.Time) (string
 	if j.MaxRetry == 0 {
 		j.MaxRetry = 3
 	}
+	backoff, err := storableBackoff(j.Backoff)
+	if err != nil {
+		return "", err
+	}
+	j.Backoff = backoff
 	data, err := json.Marshal(j)
 	if err != nil {
 		return "", fmt.Errorf("jobs/redis: marshal: %w", err)
@@ -265,19 +281,51 @@ func (q *Queue) reclaim(ctx context.Context, n int) []jobs.Job {
 	return q.collect(ctx, msgs)
 }
 
-// collect turns claimed stream messages into jobs, acking and dropping any that
-// will not decode (a retry would decode the same bytes and fail identically),
-// and recording each in the pending map so Ack/Nack/RenewLease can address it.
+// decodeJob reads a stored job. Backoff is an interface, which JSON writes but
+// cannot read back, so it is shadowed and rebuilt here.
+func decodeJob(raw string) (jobs.Job, error) {
+	var stored struct {
+		jobs.Job
+		Backoff json.RawMessage
+	}
+	if raw == "" {
+		return jobs.Job{}, errors.New(`the entry has no "job" field`)
+	}
+	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+		return jobs.Job{}, err
+	}
+	stored.Job.Backoff = decodeBackoff(stored.Backoff)
+	return stored.Job, nil
+}
+
+// quarantine moves an entry that will not decode to the dead stream, since a
+// retry would read the same bytes and fail the same way. It is acked only once
+// the copy is stored; otherwise it stays pending and a later reclaim tries again.
+func (q *Queue) quarantine(ctx context.Context, msg goredis.XMessage, raw string, reason error) {
+	log := slog.Default().With(slog.String("stream", q.stream), slog.String("message_id", msg.ID),
+		slog.String("error", reason.Error()))
+	dead := q.stream + deadStreamSuffix
+	if err := q.ops.AddDead(ctx, dead, map[string]any{
+		"job": raw, "error": reason.Error(), "message_id": msg.ID,
+	}); err != nil {
+		log.Error("jobs/redis: entry cannot be decoded, and moving it to the dead stream failed",
+			slog.String("dead_stream", dead), slog.String("move_error", err.Error()))
+		return
+	}
+	log.Error("jobs/redis: entry cannot be decoded, moved to the dead stream", slog.String("dead_stream", dead))
+	_ = q.ops.Ack(ctx, q.stream, q.group, msg.ID)
+}
+
+// collect turns claimed stream messages into jobs, quarantining any that will
+// not decode, and records each in the pending map so Ack/Nack/RenewLease can
+// address it.
 func (q *Queue) collect(ctx context.Context, msgs []goredis.XMessage) []jobs.Job {
 	var out []jobs.Job
 	for _, msg := range msgs {
 		raw, _ := msg.Values["job"].(string)
-		if raw == "" {
-			continue
-		}
-		var j jobs.Job
-		if err := json.Unmarshal([]byte(raw), &j); err != nil {
-			_ = q.ops.Ack(ctx, q.stream, q.group, msg.ID)
+		j, err := decodeJob(raw)
+		if err != nil {
+			q.quarantine(ctx, msg, raw, err)
 			continue
 		}
 		j.Attempts++

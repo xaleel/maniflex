@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"reflect"
 	"regexp"
 	"strings"
@@ -267,6 +268,13 @@ func (q *Queue) EnqueueAt(ctx context.Context, j jobs.Job, at time.Time) (string
 }
 
 func (q *Queue) EnqueueBatch(ctx context.Context, js []jobs.Job) ([]string, error) {
+	// Checked up front so that a job that can never be stored does not leave the
+	// ones before it enqueued.
+	for _, j := range js {
+		if _, err := storableBackoff(j.Backoff); err != nil {
+			return nil, err
+		}
+	}
 	ids := make([]string, len(js))
 	for i, j := range js {
 		id, err := q.enqueueAt(ctx, j, time.Now())
@@ -291,7 +299,7 @@ func (q *Queue) enqueueAt(ctx context.Context, j jobs.Job, at time.Time) (string
 	if err != nil {
 		return "", err
 	}
-	headers, err := marshalHeaders(j.Headers)
+	headers, err := marshalHeaders(j)
 	if err != nil {
 		return "", err
 	}
@@ -681,7 +689,7 @@ func (q *Queue) Nack(ctx context.Context, id string, jobErr error, delay time.Du
 // (audit JB-4/JB-9). The stored attempts is j.Attempts as given; the next claim
 // re-increments it, so the effective count is unchanged across the round-trip.
 func (q *Queue) Requeue(ctx context.Context, j jobs.Job, delay time.Duration) error {
-	headers, err := marshalHeaders(j.Headers)
+	headers, err := marshalHeaders(j)
 	if err != nil {
 		return fmt.Errorf("jobs/sql: requeue headers: %w", err)
 	}
@@ -937,12 +945,49 @@ func (q *Queue) unmarshalPayload(ctx context.Context, stored string) (json.RawMe
 	return json.RawMessage(stored), nil
 }
 
-func marshalHeaders(h map[string]string) (string, error) {
+// headerBackoff is the key Job.Backoff is stored under in the headers column,
+// which saves a schema change. It is removed again on read, so the application
+// sees only the headers it set.
+const headerBackoff = "maniflex-backoff"
+
+// marshalHeaders renders the headers column of j: its headers and its Backoff.
+func marshalHeaders(j jobs.Job) (string, error) {
+	backoff, err := storableBackoff(j.Backoff)
+	if err != nil {
+		return "", err
+	}
+	h := j.Headers
+	if backoff != nil {
+		raw, err := json.Marshal(backoff)
+		if err != nil {
+			return "", err
+		}
+		h = maps.Clone(h)
+		if h == nil {
+			h = map[string]string{}
+		}
+		h[headerBackoff] = string(raw)
+	}
 	if len(h) == 0 {
 		return "{}", nil
 	}
 	b, err := json.Marshal(h)
 	return string(b), err
+}
+
+// unmarshalHeaders sets the Headers and Backoff of j from the headers column.
+func unmarshalHeaders(column string, j *jobs.Job) {
+	if column == "" || column == "{}" {
+		return
+	}
+	_ = json.Unmarshal([]byte(column), &j.Headers)
+	if raw, ok := j.Headers[headerBackoff]; ok {
+		j.Backoff = decodeBackoff([]byte(raw))
+		delete(j.Headers, headerBackoff)
+		if len(j.Headers) == 0 {
+			j.Headers = nil
+		}
+	}
 }
 
 // poisonRow is a claimed row whose payload would not decode. Dequeue quarantines
@@ -998,9 +1043,7 @@ func (q *Queue) scanJobs(ctx context.Context, rows *stdsql.Rows) ([]jobs.Job, []
 		if nb := parseTS(notBefore); nb != nil {
 			j.NotBefore = *nb
 		}
-		if headers != "" && headers != "{}" {
-			_ = json.Unmarshal([]byte(headers), &j.Headers)
-		}
+		unmarshalHeaders(headers, &j)
 		out = append(out, j)
 	}
 	return out, poison, rows.Err()
@@ -1067,9 +1110,7 @@ func (q *Queue) scanJobStates(ctx context.Context, rows *stdsql.Rows) ([]jobs.Jo
 			GroupKey: groupKey,
 			Attempts: attempts,
 		}
-		if headers != "" && headers != "{}" {
-			_ = json.Unmarshal([]byte(headers), &j.Headers)
-		}
+		unmarshalHeaders(headers, &j)
 		state := jobs.JobState{
 			Job:    j,
 			Status: jobs.Status(status),

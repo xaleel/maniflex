@@ -129,6 +129,9 @@ type Queue interface {
 
 // Source is the consumer surface, implemented by adapters. The Worker calls
 // these methods; application code does not call them directly.
+//
+// The Worker's context for a call about a claimed job carries the attempt it is
+// about; see AttemptFromContext.
 type Source interface {
 	// Dequeue claims up to n ready jobs and returns them. It sets Job.Attempts
 	// to the current attempt count for each returned job.

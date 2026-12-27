@@ -421,9 +421,10 @@ func (q *Queue) collect(ctx context.Context, msgs []goredis.XMessage, deliveries
 // clock, and reclaim eligibility is governed by ReclaimMinIdle. Renewing simply
 // resets that clock to zero.
 func (q *Queue) RenewLease(ctx context.Context, id string, _ time.Duration) error {
-	q.pendingMu.Lock()
-	e, ok := q.pending[id]
-	q.pendingMu.Unlock()
+	e, ok, err := q.held(ctx, id)
+	if err != nil {
+		return err
+	}
 	if !ok || e.msgID == "" {
 		return nil
 	}
@@ -433,6 +434,20 @@ func (q *Queue) RenewLease(ctx context.Context, id string, _ time.Duration) erro
 	return nil
 }
 
+// held returns this worker's record of the message that delivered job id. It fails
+// if ctx names another attempt than the one recorded: the worker lost the job and
+// has since reclaimed or finished it, so the call comes from a run that is over.
+func (q *Queue) held(ctx context.Context, id string) (e pendingEntry, ok bool, err error) {
+	q.pendingMu.Lock()
+	e, ok = q.pending[id]
+	q.pendingMu.Unlock()
+	if n, named := jobs.AttemptFromContext(ctx); named && (!ok || e.job.Attempts != n) {
+		return e, ok, fmt.Errorf("jobs/redis: attempt %d of job %s is over, so it was left alone; "+
+			"the job was reclaimed and may be running again", n, id)
+	}
+	return e, ok, nil
+}
+
 func (q *Queue) Ack(ctx context.Context, id string) error {
 	return q.xack(ctx, id)
 }
@@ -440,9 +455,10 @@ func (q *Queue) Ack(ctx context.Context, id string) error {
 // Nack puts the job back to run again after delay and releases the message that
 // delivered it, in one step.
 func (q *Queue) Nack(ctx context.Context, id string, jobErr error, delay time.Duration) error {
-	q.pendingMu.Lock()
-	e, ok := q.pending[id]
-	q.pendingMu.Unlock()
+	e, ok, err := q.held(ctx, id)
+	if err != nil {
+		return err
+	}
 	if !ok {
 		return nil
 	}
@@ -491,10 +507,10 @@ func (q *Queue) Dead(ctx context.Context, id string, jobErr error) error {
 // (audit JB-4/JB-9). j.Attempts is stored as given; the next Dequeue increments
 // it, so an unhandled round-trip leaves the effective attempt count unchanged.
 func (q *Queue) Requeue(ctx context.Context, j jobs.Job, delay time.Duration) error {
-	q.pendingMu.Lock()
-	e, ok := q.pending[j.ID]
-	q.pendingMu.Unlock()
-	var err error
+	e, ok, err := q.held(ctx, j.ID)
+	if err != nil {
+		return err
+	}
 	if ok && e.msgID != "" {
 		err = q.giveBack(ctx, e.msgID, j, delay)
 	} else {
@@ -507,8 +523,11 @@ func (q *Queue) Requeue(ctx context.Context, j jobs.Job, delay time.Duration) er
 }
 
 func (q *Queue) xack(ctx context.Context, jobID string) error {
+	e, ok, err := q.held(ctx, jobID)
+	if err != nil {
+		return err
+	}
 	q.pendingMu.Lock()
-	e, ok := q.pending[jobID]
 	delete(q.pending, jobID)
 	q.pendingMu.Unlock()
 	if !ok || e.msgID == "" {

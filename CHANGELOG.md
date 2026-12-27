@@ -21,6 +21,8 @@
 - **Bugfix:** the `job_statuses` row of a job enqueued in a transaction is written in that transaction, so a rollback no longer leaves a row that stays on `enqueued`. On SQLite such an enqueue hung for ever. A status row that cannot be written is logged.
 - **Bugfix (behaviour change):** the `scheduled/jobsx` job fails when the sweep had errors, as documented, so it is retried and then dead-lettered. It used to succeed with the errors in its output. The output also has `skipped` and `truncated`.
 - **Bugfix (behaviour change):** `jobs/sql` `Cancel` inside a transaction takes effect when that commits and is undone by a rollback, as `Enqueue` is. It used to take effect at once on Postgres, and to hang on SQLite.
+- **Bugfix:** a `jobs/sql` or `jobs/redis` worker that loses a job and claims it again no longer lets the first run finish or return the job under the second.
+- **Feature:** `jobs.AttemptFromContext` and `jobs.WithAttempt`. The worker's context for `Ack`, `Nack`, `Dead`, `Requeue` and `RenewLease` names the attempt, so a custom `jobs.Source` can tell two runs of a job apart.
 
 ## v0.19.0 (2026-12-25)
 

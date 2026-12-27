@@ -415,3 +415,59 @@ func ackIDs(t *testing.T, client *goredis.Client, q *Queue) (ids []string) {
 	}
 	return ids
 }
+
+// A worker whose job went quiet for ReclaimMinIdle can reclaim it itself, with the
+// first run still going. The message, the consumer and the job id are then the same
+// for both runs, and only the attempt tells them apart.
+func TestServer_OldRunCannotEndTheNewOneOnTheSameWorker(t *testing.T) {
+	ctx := context.Background()
+	q, client := serverQueue(t, Options{ReclaimMinIdle: 20 * time.Millisecond, ConsumerID: "w"})
+	if _, err := q.Enqueue(ctx, jobs.Job{ID: "j", Type: "t", MaxRetry: 9}); err != nil {
+		t.Fatal(err)
+	}
+	first := dequeueOne(t, q)
+	time.Sleep(40 * time.Millisecond)
+	second := dequeueOne(t, q)
+	if first.Attempts != 1 || second.Attempts != 2 {
+		t.Fatalf("attempts %d and %d, want 1 and 2", first.Attempts, second.Attempts)
+	}
+	entries := func() (stream, pending int64) {
+		p, err := client.XPending(ctx, q.stream, q.group).Result()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return client.XLen(ctx, q.stream).Val() + client.ZCard(ctx, q.delayed).Val(), p.Count
+	}
+	old, live := jobs.WithAttempt(ctx, 1), jobs.WithAttempt(ctx, 2)
+	calls := []struct {
+		name string
+		call func() error
+	}{
+		{"RenewLease", func() error { return q.RenewLease(old, "j", 0) }},
+		{"Requeue", func() error { return q.Requeue(old, first, 0) }},
+		{"Nack", func() error { return q.Nack(old, "j", nil, 0) }},
+		{"Dead", func() error { return q.Dead(old, "j", nil) }},
+		{"Ack", func() error { return q.Ack(old, "j") }},
+	}
+	for _, c := range calls {
+		if c.call() == nil {
+			t.Errorf("%s by the old run reported success", c.name)
+		}
+		if s, p := entries(); s != 1 || p != 1 {
+			t.Errorf("after %s by the old run: %d entries, %d pending, want 1 and 1", c.name, s, p)
+		}
+	}
+	if err := q.Ack(live, "j"); err != nil {
+		t.Errorf("Ack by the live run: %v", err)
+	}
+	if s, p := entries(); s != 1 || p != 0 {
+		t.Errorf("after the live run's Ack: %d entries, %d pending, want 1 and 0", s, p)
+	}
+	// The old run ending last must not store the finished job again either.
+	if q.Requeue(old, first, 0) == nil {
+		t.Error("Requeue of a finished job by the old run reported success")
+	}
+	if s, _ := entries(); s != 1 {
+		t.Errorf("%d entries, want 1: the finished job was queued again", s)
+	}
+}

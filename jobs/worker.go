@@ -372,7 +372,7 @@ func (w *Worker) handle(ctx context.Context, j Job) {
 	var stopRenew context.CancelFunc
 	if lr, ok := w.cfg.Source.(LeaseRenewer); ok {
 		var renewCtx context.Context
-		renewCtx, stopRenew = context.WithCancel(ctx)
+		renewCtx, stopRenew = context.WithCancel(WithAttempt(ctx, j.Attempts))
 		go w.renewLoop(renewCtx, lr, j.ID, logger)
 	}
 
@@ -388,7 +388,7 @@ func (w *Worker) handle(ctx context.Context, j Job) {
 	// succeeded unacknowledged — so it is redelivered and runs a second time
 	// (audit JB-5). The context is still bounded, so a hung backend cannot stall
 	// shutdown, and it keeps ctx's trace values.
-	termCtx, termCancel := w.terminalContext(ctx)
+	termCtx, termCancel := w.terminalContext(ctx, j)
 	defer termCancel()
 
 	if err != nil && w.requeueInterrupted(ctx, termCtx, j, err, logger) {
@@ -440,9 +440,9 @@ const terminalWriteTimeout = 30 * time.Second
 // terminalContext derives the context used to finalise a job's outcome. It is
 // detached from ctx's cancellation — the finalising write must not be abandoned
 // just because the worker is stopping — but bounded and value-preserving. See
-// the call site in handle for why (audit JB-5).
-func (w *Worker) terminalContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), terminalWriteTimeout)
+// the call site in handle for why (audit JB-5). It names the attempt it ends.
+func (w *Worker) terminalContext(ctx context.Context, j Job) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(WithAttempt(context.WithoutCancel(ctx), j.Attempts), terminalWriteTimeout)
 }
 
 // interruptedRequeueDelay keeps a job given back by a stopping worker from being
@@ -487,7 +487,7 @@ func (w *Worker) requeueInterrupted(runCtx, termCtx context.Context, j Job, err 
 // shuts down, or the job would be left stuck running (audit JB-4/JB-5).
 func (w *Worker) requeueUnhandled(ctx context.Context, j Job, logger *slog.Logger) {
 	err := fmt.Errorf("no handler registered for job type %q", j.Type)
-	termCtx, termCancel := w.terminalContext(ctx)
+	termCtx, termCancel := w.terminalContext(ctx, j)
 	defer termCancel()
 
 	rq, ok := w.cfg.Source.(Requeuer)
@@ -695,6 +695,26 @@ func (w *Worker) renewLoop(ctx context.Context, lr LeaseRenewer, id string, logg
 			}
 		}
 	}
+}
+
+type attemptKey struct{}
+
+// WithAttempt returns a context saying which attempt of a job a Source call is
+// about: the Job.Attempts its Dequeue returned. The Worker sets it on the context
+// of every Ack, Nack, Dead, Requeue and RenewLease.
+//
+// The job's id alone does not say it. A worker that loses a job's lease can claim
+// the same job again while its first run is still going, and the first run must not
+// then end the second one's claim.
+func WithAttempt(ctx context.Context, attempt int) context.Context {
+	return context.WithValue(ctx, attemptKey{}, attempt)
+}
+
+// AttemptFromContext returns the attempt set by WithAttempt. ok is false when there
+// is none, as when a Source is called directly.
+func AttemptFromContext(ctx context.Context) (attempt int, ok bool) {
+	attempt, ok = ctx.Value(attemptKey{}).(int)
+	return attempt, ok
 }
 
 // traceIDKey is the context key for propagating W3C traceparent values.

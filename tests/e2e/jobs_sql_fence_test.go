@@ -84,3 +84,125 @@ func TestJobsSQLFence_StaleWorkerCannotTouchTheNewOwnersJob(t *testing.T) {
 		})
 	}
 }
+
+// The same worker can lose a job and then claim it back, with the first run still
+// going. Both runs then belong to one Queue and share the job's id, so the Worker
+// says which run it is finishing.
+func TestJobsSQLFence_OldRunCannotEndTheNewOneOnTheSameWorker(t *testing.T) {
+	for _, outcome := range []string{"succeeds", "fails", "dies"} {
+		t.Run(outcome, func(t *testing.T) {
+			ctx := context.Background()
+			db := rawJobsDB(t)
+			table := "refence_" + outcome
+			if err := jobssql.Migrate(ctx, db, jobsDriver(), jobssql.WithTableName(table)); err != nil {
+				t.Fatal(err)
+			}
+			q := jobssql.New(db, jobssql.WithTableName(table), jobssql.WithLeaseDuration(50*time.Millisecond))
+			maxRetry := 9
+			if outcome == "dies" {
+				maxRetry = 2
+			}
+			id, err := q.Enqueue(ctx, jobs.Job{Type: "t", MaxRetry: maxRetry})
+			if err != nil {
+				t.Fatal(err)
+			}
+			started := make(chan int, 4)
+			release := map[int]chan struct{}{1: make(chan struct{}), 2: make(chan struct{})}
+			w, err := jobs.NewWorker(jobs.WorkerConfig{
+				Source: q, Concurrency: 2, EmptyQueueBackoff: 5 * time.Millisecond, MaxEmptyQueueBackoff: 5 * time.Millisecond,
+				LeaseRenew: time.Hour, // the lease lapses under the first run
+				Handlers: map[string]jobs.Handler{"t": func(_ context.Context, j jobs.Job) (jobs.Result, error) {
+					started <- j.Attempts
+					<-release[j.Attempts]
+					if j.Attempts == 1 && outcome != "succeeds" {
+						return jobs.Result{}, errors.New("x")
+					}
+					return jobs.Result{}, nil
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			go func() { _ = w.Run(ctx) }()
+			for want := 1; want <= 2; want++ {
+				select {
+				case got := <-started:
+					if got != want {
+						t.Fatalf("attempt %d started, want %d", got, want)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("attempt %d never started", want)
+				}
+			}
+			w.Stop() // no third run: this is about the two that exist
+
+			// Give the second run a lease that lasts, then let the first one end.
+			if _, err := db.Exec(ph(`UPDATE `+table+` SET lease_until=? WHERE id=?`),
+				time.Now().Add(time.Hour).UTC().Format("2006-01-02T15:04:05.000000000Z07:00"), id); err != nil {
+				t.Fatal(err)
+			}
+			close(release[1])
+			time.Sleep(150 * time.Millisecond)
+			if st, err := q.Get(ctx, id); err != nil || st.Status != jobs.StatusRunning || st.Attempts != 2 {
+				t.Errorf("after the old run ended the job is %s on attempt %d (err %v), want running on 2", st.Status, st.Attempts, err)
+			}
+			close(release[2])
+			shutdownOK(t, w)
+			if st, err := q.Get(ctx, id); err != nil || st.Status != jobs.StatusSucceeded {
+				t.Errorf("after the new run ended the job is %s (err %v), want succeeded", st.Status, err)
+			}
+		})
+	}
+}
+
+// Each call the Worker makes about a job is refused for an attempt that is over,
+// and refusing it leaves this Queue's own record of the live one alone.
+func TestJobsSQLFence_EveryCallIsForOneAttempt(t *testing.T) {
+	ctx := context.Background()
+	db := rawJobsDB(t)
+	const table = "refence_calls"
+	if err := jobssql.Migrate(ctx, db, jobsDriver(), jobssql.WithTableName(table)); err != nil {
+		t.Fatal(err)
+	}
+	q := jobssql.New(db, jobssql.WithTableName(table))
+	id, err := q.Enqueue(ctx, jobs.Job{Type: "t", MaxRetry: 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var j jobs.Job
+	for range 2 {
+		got, err := q.Dequeue(ctx, 1)
+		if err != nil || len(got) != 1 {
+			t.Fatalf("dequeue: %v, %d jobs", err, len(got))
+		}
+		if j = got[0]; j.Attempts == 1 {
+			if _, err := db.Exec(ph(`UPDATE `+table+` SET status='enqueued', lease_until=NULL WHERE id=?`), id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if j.Attempts != 2 {
+		t.Fatalf("on attempt %d, want 2", j.Attempts)
+	}
+	old := jobs.WithAttempt(ctx, 1)
+	for name, call := range map[string]func() error{
+		"Ack":        func() error { return q.Ack(old, id) },
+		"Nack":       func() error { return q.Nack(old, id, errors.New("x"), 0) },
+		"Dead":       func() error { return q.Dead(old, id, errors.New("x")) },
+		"Requeue":    func() error { return q.Requeue(old, j, 0) },
+		"RenewLease": func() error { return q.RenewLease(old, id, time.Hour) },
+	} {
+		if call() == nil {
+			t.Errorf("%s for the attempt that is over reported success", name)
+		}
+		if st, err := q.Get(ctx, id); err != nil || st.Status != jobs.StatusRunning {
+			t.Fatalf("after %s the job is %s (err %v), want running", name, st.Status, err)
+		}
+	}
+	if _, err := db.Exec(ph(`UPDATE `+table+` SET attempts=3 WHERE id=?`), id); err != nil {
+		t.Fatal(err)
+	}
+	if q.Ack(ctx, id) == nil {
+		t.Error("a refused call made this Queue forget the claim it does hold")
+	}
+}

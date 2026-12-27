@@ -670,12 +670,17 @@ func (q *Queue) isGroupRunningViolation(err error) bool {
 // row of the one running it, which put the job up for a third claim and broke
 // its GroupKey (audit JOB-5).
 //
-// A job this Queue did not claim is matched by id only: there is no claim to
-// compare. If this same Queue reclaims a job it had lost, the newer claim counts.
-func (q *Queue) held(p *sqlcore.PlaceholderBuilder, id string) (cond string, tracked bool) {
+// The attempt is the one ctx names, which the Worker always does: this Queue may
+// have lost the job and claimed it again with the first run still going. Without
+// one it is that of this Queue's latest claim, and a job it did not claim is
+// matched by id only, there being no claim to compare.
+func (q *Queue) held(ctx context.Context, p *sqlcore.PlaceholderBuilder, id string) (cond string, tracked bool) {
 	q.claimsMu.Lock()
 	attempts, tracked := q.claims[id]
 	q.claimsMu.Unlock()
+	if n, ok := jobs.AttemptFromContext(ctx); ok {
+		attempts, tracked = n, true
+	}
 	cond = `"id"=` + p.Add(id)
 	if tracked {
 		cond += ` AND "status"='running' AND "attempts"=` + p.Add(attempts)
@@ -686,13 +691,15 @@ func (q *Queue) held(p *sqlcore.PlaceholderBuilder, id string) (cond string, tra
 // finalise ends this Queue's hold on job id by applying set to its row. p holds
 // the arguments of set. It fails, changing nothing, if the hold was lost.
 func (q *Queue) finalise(ctx context.Context, id, set string, p *sqlcore.PlaceholderBuilder) error {
-	cond, tracked := q.held(p, id)
+	cond, tracked := q.held(ctx, p, id)
 	res, err := q.db.ExecContext(ctx, q.q(`UPDATE "job_queue" SET `+set+` WHERE `+cond), p.Args()...)
 	if err != nil {
 		return err // the hold stands, so the caller can try again
 	}
 	q.claimsMu.Lock()
-	delete(q.claims, id)
+	if n, ok := jobs.AttemptFromContext(ctx); !ok || q.claims[id] == n {
+		delete(q.claims, id)
+	}
 	q.claimsMu.Unlock()
 	return q.checkHeld(res, tracked, id)
 }
@@ -801,7 +808,7 @@ func (q *Queue) RenewLease(ctx context.Context, id string, d time.Duration) erro
 	}
 	set := fmt.Sprintf(`"lease_until"=%s(COALESCE("lease_until", %s), %s),"updated_at"=%s`,
 		maxFn, p.Add(until), p.Add(until), p.Add(nowStr))
-	cond, tracked := q.held(p, id)
+	cond, tracked := q.held(ctx, p, id)
 	res, err := q.db.ExecContext(ctx,
 		q.q(`UPDATE "job_queue" SET `+set+` WHERE `+cond+` AND "status"='running'`), p.Args()...)
 	if err != nil {

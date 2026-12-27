@@ -23,6 +23,7 @@
 - **Bugfix (behaviour change):** `jobs/sql` `Cancel` inside a transaction takes effect when that commits and is undone by a rollback, as `Enqueue` is. It used to take effect at once on Postgres, and to hang on SQLite.
 - **Bugfix:** a `jobs/sql` or `jobs/redis` worker that loses a job and claims it again no longer lets the first run finish or return the job under the second.
 - **Feature:** `jobs.AttemptFromContext` and `jobs.WithAttempt`. The worker's context for `Ack`, `Nack`, `Dead`, `Requeue` and `RenewLease` names the attempt, so a custom `jobs.Source` can tell two runs of a job apart.
+- **Bugfix:** `scheduled` rows that always fail no longer hide the due rows behind them once they fill a batch. A tick reads up to 10 batches of `BatchSize` while rows fail and more are due.
 
 ## v0.19.0 (2026-12-25)
 

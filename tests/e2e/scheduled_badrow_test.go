@@ -33,16 +33,22 @@ type badRowSetup struct {
 	meta   *maniflex.ModelMeta
 	runner *scheduled.Runner
 	hooks  []string
+	onSet  func(id string)
 }
 
 func newBadRowSetup(t *testing.T) *badRowSetup {
+	t.Helper()
+	return newBadRowSetupOf(t, 100)
+}
+
+func newBadRowSetupOf(t *testing.T, batchSize int) *badRowSetup {
 	t.Helper()
 	s := &badRowSetup{srv: testutil.NewServer(t, testutil.Options{Models: []any{badRowDoc{}}})}
 	server := s.srv.ManiflexServer()
 	s.meta, _ = server.Registry().Get("badRowDoc")
 	var err error
 	s.runner, err = scheduled.New(server, scheduled.Config{
-		Interval: time.Hour, BatchSize: 100,
+		Interval: time.Hour, BatchSize: batchSize,
 		OnDelete:   func(_, id string) { s.hooks = append(s.hooks, "delete "+id) },
 		OnSetField: func(_, id, _, _ string) { s.hooks = append(s.hooks, "set "+id) },
 	})
@@ -122,6 +128,131 @@ func TestScheduledBadRow_ErrorsAreCapped(t *testing.T) {
 	rep, _ := s.runner.Sweep(context.Background())
 	if len(rep.Errors) != 11 || !strings.Contains(rep.Errors[10].Error(), "20 more") {
 		t.Errorf("%d errors, last %v; want 10 and a count of the other 20", len(rep.Errors), rep.Errors[max(0, len(rep.Errors)-1)])
+	}
+}
+
+// A whole batch of rows that always fail was read again on every tick, and nothing
+// behind it was ever reached.
+func TestScheduledBadRow_AFullBatchDoesNotHideTheRest(t *testing.T) {
+	for _, size := range []int{1, 3} {
+		t.Run(fmt.Sprintf("BatchSize=%d", size), func(t *testing.T) {
+			s := newBadRowSetupOf(t, size)
+			for range 2 * size {
+				s.pin(t, s.create(t, "purge_at"))
+			}
+			good, flip := s.create(t, "purge_at"), s.create(t, "flip_at")
+			for tick := 1; tick <= 2; tick++ {
+				rep, err := s.runner.Sweep(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Each bad row is tried and reported once a tick, and with everything
+				// due looked at there is no backlog.
+				if len(rep.Errors) != 2*size || rep.Truncated {
+					t.Errorf("tick %d: %d errors, Truncated=%v, want %d and false: %v", tick, len(rep.Errors), rep.Truncated, 2*size, rep.Errors)
+				}
+			}
+			if s.exists(good) {
+				t.Error("the row behind the bad ones was not deleted")
+			}
+			slices.Sort(s.hooks)
+			if want := []string{"delete " + good, "set " + flip}; !slices.Equal(s.hooks, want) {
+				t.Errorf("hooks = %v, want %v", s.hooks, want)
+			}
+		})
+	}
+}
+
+// Reading on is bounded, and only failures cause it: a plain backlog still drains
+// one batch per tick.
+func TestScheduledBadRow_ReadingOnIsBounded(t *testing.T) {
+	s := newBadRowSetupOf(t, 2)
+	for range 25 {
+		s.pin(t, s.create(t, "purge_at"))
+	}
+	rep, _ := s.runner.Sweep(context.Background())
+	if !rep.Truncated || len(rep.Errors) != 11 || !strings.Contains(rep.Errors[10].Error(), "10 more") {
+		t.Errorf("Truncated=%v, errors %v; want a backlog after 10 batches of 2, all failed", rep.Truncated, rep.Errors)
+	}
+
+	s = newBadRowSetupOf(t, 2)
+	for range 5 {
+		s.create(t, "purge_at")
+	}
+	if rep, _ := s.runner.Sweep(context.Background()); rep.Deleted != 2 || !rep.Truncated {
+		t.Errorf("a backlog with no failures: %+v, want 2 deleted and Truncated", rep)
+	}
+}
+
+// failLaterRead lets the first read of purge_at through and breaks the next.
+type failLaterRead struct {
+	maniflex.DBAdapter
+	reads  int
+	panics bool
+}
+
+func (a *failLaterRead) FindMany(ctx context.Context, m *maniflex.ModelMeta, q *maniflex.QueryParams) ([]any, int64, error) {
+	if q.Filters[0].Field == "purge_at" {
+		if a.reads++; a.reads == 2 {
+			if a.panics {
+				panic("read broke")
+			}
+			return nil, 0, fmt.Errorf("read broke")
+		}
+	}
+	return a.DBAdapter.FindMany(ctx, m, q)
+}
+
+// withBrokenRead returns a runner over the same database, reading through a
+// failLaterRead, with a BatchSize of 1.
+func (s *badRowSetup) withBrokenRead(t *testing.T, panics bool) (*failLaterRead, *scheduled.Runner) {
+	t.Helper()
+	broken := &failLaterRead{DBAdapter: s.srv.ManiflexServer().DB(), panics: panics}
+	server := maniflex.New(maniflex.Config{})
+	server.MustRegister(badRowDoc{})
+	server.SetDB(broken)
+	runner, err := scheduled.New(server, scheduled.Config{
+		BatchSize: 1, OnSetField: func(_, id, _, _ string) { s.onSet(id) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return broken, runner
+}
+
+// A failure with nothing waiting behind it costs no second read.
+func TestScheduledBadRow_NoBacklogNoSecondRead(t *testing.T) {
+	s := newBadRowSetupOf(t, 1)
+	s.pin(t, s.create(t, "purge_at"))
+	reads, runner := s.withBrokenRead(t, false)
+	if rep, _ := runner.Sweep(context.Background()); reads.reads != 1 || len(rep.Errors) != 1 {
+		t.Errorf("%d reads, errors %v; want 1 and the bad row", reads.reads, rep.Errors)
+	}
+}
+
+// What the first batch committed is reported, and its hooks fire, even if reading
+// on then goes wrong.
+func TestScheduledBadRow_LaterErrorKeepsEarlierWork(t *testing.T) {
+	for _, panics := range []bool{false, true} {
+		t.Run(fmt.Sprintf("panics=%v", panics), func(t *testing.T) {
+			s := newBadRowSetupOf(t, 1)
+			s.pin(t, s.create(t, "purge_at"))
+			s.pin(t, s.create(t, "purge_at"))
+			flip := s.create(t, "flip_at")
+			broken, runner := s.withBrokenRead(t, panics)
+			var hooks []string
+			s.onSet = func(id string) { hooks = append(hooks, id) }
+			rep, _ := runner.Sweep(context.Background())
+			if broken.reads != 2 {
+				t.Fatalf("%d reads, want 2", broken.reads)
+			}
+			if rep.Updated != 1 || !rep.Truncated || !slices.Equal(hooks, []string{flip}) {
+				t.Errorf("report %+v, hooks %v; want the committed update in both", rep, hooks)
+			}
+			if len(rep.Errors) != 2 || !strings.Contains(rep.Errors[1].Error(), "read broke") {
+				t.Errorf("Errors = %v, want the bad row and the broken read", rep.Errors)
+			}
+		})
 	}
 }
 

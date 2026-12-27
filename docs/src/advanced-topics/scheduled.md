@@ -106,7 +106,7 @@ unconditionally and pay no cost.
 | Field | Default | Purpose |
 |---|---|---|
 | `Interval` | `1m` | how often the loop ticks |
-| `BatchSize` | `500` | maximum rows processed per (model, spec) per tick; a larger backlog sets `Report.Truncated` and logs a WARN |
+| `BatchSize` | `500` | maximum rows processed per (model, spec) per tick, not counting further batches read because rows failed; a larger backlog sets `Report.Truncated` and logs a WARN |
 | `Logger` | `slog.Default()` | structured log sink |
 | `Clock` | `time.Now().UTC` | injectable; tests override |
 | `Locker` | nil | leader election: gate each tick so one replica sweeps per interval (see [Distributed runners](#distributed-runners)) |
@@ -182,6 +182,11 @@ backlog drains over successive ticks. When that happens the tick sets
 `Report.Truncated` and logs a WARN, so a backlog building faster than it
 drains is visible rather than silent. Act on it by raising `BatchSize`,
 tightening `Interval`, or draining out-of-band with `Sweep`.
+
+A row whose action fails stays due and is tried again on every tick. So that such
+rows cannot hide the ones behind them, a spec with a backlog reads another batch
+when rows in the last one failed, up to 10 batches per tick. Fix or unschedule
+the rows named in `Report.Errors`: more than 10 batches of them do block the rest.
 
 ## Distributed runners
 

@@ -45,7 +45,7 @@ type Locker interface {
 // Config tunes the Runner. All fields are optional.
 type Config struct {
 	Interval  time.Duration    // tick interval; default 1m
-	BatchSize int              // max rows per model per spec per tick; default 500
+	BatchSize int              // max rows per model per spec per batch; a tick reads one, or up to 10 if rows fail; default 500
 	Logger    *slog.Logger     // default slog.Default()
 	Clock     func() time.Time // injectable; default time.Now (UTC). Tests override.
 
@@ -69,7 +69,7 @@ type Report struct {
 	Deleted   int
 	Updated   int
 	Skipped   int  // rows whose action matched 0 rows (already gone) — skipped, not errored
-	Truncated bool // a spec's due set exceeded BatchSize this tick; a backlog remains, draining over later ticks
+	Truncated bool // a spec had more rows due than this tick took on; a backlog remains, draining over later ticks
 	PerModel  map[string]ModelCount
 	Errors    []error // non-fatal errors of a model or a row; Sweep continues past them
 }
@@ -245,12 +245,8 @@ func (r *Runner) Sweep(ctx context.Context) (Report, error) {
 	now := r.cfg.Clock()
 
 	for _, meta := range r.models {
-		res, err := r.sweepModel(ctx, meta, now)
-		if err != nil {
-			rep.Errors = append(rep.Errors, err)
-			continue
-		}
-		rep.Errors = append(rep.Errors, res.rowErrors...)
+		res := r.sweepModel(ctx, meta, now)
+		rep.Errors = append(rep.Errors, res.errors...)
 		rep.Deleted += res.deleted
 		rep.Updated += res.updated
 		rep.Skipped += res.skipped

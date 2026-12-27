@@ -1,22 +1,25 @@
 package sql
 
 import (
-	stdsql "database/sql"
 	"context"
+	stdsql "database/sql"
 	"fmt"
+	"hash/fnv"
 	"strings"
 )
 
 // Migrate creates the job queue table if it does not exist.
-// Call this once at startup before creating a Queue. driver must be "postgres"
-// or "sqlite". Pass WithTableName to migrate a non-default table (the table and
-// its indexes are renamed consistently so multiple queues can share a database).
+// Call this once at startup before creating a Queue; replicas starting together
+// may all call it. driver takes the same names as WithDriver: "postgres" or
+// "sqlite", or "" to detect it from db. Pass WithTableName to migrate a
+// non-default table (the table and its indexes are renamed consistently so
+// multiple queues can share a database).
 func Migrate(ctx context.Context, db *stdsql.DB, driver string, opts ...Option) error {
 	cfg, err := newConfig(opts)
 	if err != nil {
 		return err
 	}
-	isPG := driver == "postgres"
+	isPG := resolveIsPG(driver, db)
 
 	// rename rewrites the default table/index identifiers to the configured table.
 	rename := func(s string) string {
@@ -53,7 +56,25 @@ func Migrate(ctx context.Context, db *stdsql.DB, driver string, opts ...Option) 
   "completed_at" %[1]s       NULL
 )`, tsType)
 
-	if _, err := db.ExecContext(ctx, rename(ddl)); err != nil {
+	var exec sqlExecer = db
+	commit := func() error { return nil }
+	if isPG {
+		// IF NOT EXISTS is no guard against a concurrent session on Postgres: both
+		// find the object missing, and the second to create it fails on a catalogue
+		// index. The lock makes replicas booting together take turns, and is
+		// released with the transaction (audit JOB-8).
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("jobs/sql: migrate: %w", err)
+		}
+		defer tx.Rollback() //nolint:errcheck // no-op after Commit
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, migrateLockKey(cfg.table)); err != nil {
+			return fmt.Errorf("jobs/sql: migrate lock: %w", err)
+		}
+		exec, commit = tx, tx.Commit
+	}
+
+	if _, err := exec.ExecContext(ctx, rename(ddl)); err != nil {
 		return fmt.Errorf("jobs/sql: migrate: %w", err)
 	}
 
@@ -66,7 +87,7 @@ func Migrate(ctx context.Context, db *stdsql.DB, driver string, opts ...Option) 
 		`CREATE INDEX IF NOT EXISTS "job_queue_group_key_status"  ON "job_queue" ("group_key","status")`,
 	}
 	for _, idx := range indexes {
-		if _, err := db.ExecContext(ctx, rename(idx)); err != nil {
+		if _, err := exec.ExecContext(ctx, rename(idx)); err != nil {
 			return fmt.Errorf("jobs/sql: migrate index: %w", err)
 		}
 	}
@@ -86,9 +107,18 @@ func Migrate(ctx context.Context, db *stdsql.DB, driver string, opts ...Option) 
 	// is the correct loud signal: drain or clear the duplicate running jobs
 	// first, then migrate.
 	uniqIdx := `CREATE UNIQUE INDEX IF NOT EXISTS "job_queue_group_running" ON "job_queue" ("group_key") WHERE "status" = 'running' AND "group_key" != ''`
-	if _, err := db.ExecContext(ctx, rename(uniqIdx)); err != nil {
+	if _, err := exec.ExecContext(ctx, rename(uniqIdx)); err != nil {
 		return fmt.Errorf("jobs/sql: migrate group-running index (a pre-existing "+
 			"duplicate running job for one group_key blocks this — clear it first): %w", err)
 	}
+	if err := commit(); err != nil {
+		return fmt.Errorf("jobs/sql: migrate commit: %w", err)
+	}
 	return nil
+}
+
+func migrateLockKey(table string) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("maniflex.jobs.migrate:" + table))
+	return int64(h.Sum64())
 }

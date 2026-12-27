@@ -391,21 +391,23 @@ func broadcaster(t *testing.T, b *Bus) (got <-chan string, queues <-chan string,
 	return ids, names, cancel
 }
 
-// namingChannel reports the name of each temporary queue it declares.
+// namingChannel reports the name of each temporary queue once it is bound. An
+// event published any earlier, when the queue is only declared or consumed, has
+// no route to it and is dropped.
 type namingChannel struct {
 	amqpConsumerChannel
 	names chan<- string
 }
 
-func (n namingChannel) QueueDeclareTemporary() (string, error) {
-	name, err := n.amqpConsumerChannel.QueueDeclareTemporary()
+func (n namingChannel) QueueBind(queue, bindingKey, exchange string) error {
+	err := n.amqpConsumerChannel.QueueBind(queue, bindingKey, exchange)
 	if err == nil {
 		select {
-		case n.names <- name:
+		case n.names <- queue:
 		default: // a test that stopped reading must not wedge the subscription
 		}
 	}
-	return name, err
+	return err
 }
 
 func nextQueue(t *testing.T, queues <-chan string) string {

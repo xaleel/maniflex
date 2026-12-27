@@ -891,9 +891,9 @@ queue.Enqueue(ctx, jobs.Job{
 ```
 
 `jobs/inproc` tracks running keys in memory. `jobs/sql` enforces the key on two
-levels: the claim query ranks candidates with `ROW_NUMBER() OVER (PARTITION BY
-group_key)` and takes only the top row per key, so a single `Dequeue` — however
-large its batch — never starts two jobs of one key; and a partial unique index
+levels: the claim query considers only the first ready job of each key, so a
+single `Dequeue` — however large its batch — never starts two jobs of one key,
+and one key's backlog does not crowd others out; and a partial unique index
 on `(group_key) WHERE status = 'running'` makes a second running job of a key
 impossible even across two workers claiming at the same instant, which the query
 alone cannot prevent on Postgres. An empty `GroupKey` opts out of serialisation

@@ -338,23 +338,12 @@ func (r *contendedOutRecorder) count() int {
 	return r.hits
 }
 
-// Two Postgres claimers can both see a group key as free — neither's UPDATE has
-// committed — pick the same job and both write it, so the partial unique index
-// rejects the loser. The adapter is meant to absorb that by retrying. With only
-// three attempts it ran out often enough that the raw "duplicate key value
-// violates unique constraint" surfaced to the caller in about 40% of runs at
-// this concurrency, stalling a worker for a second over ordinary contention
-// (audit NEW-3).
-//
-// What fixed it was the attempt count. Losing is structural here: with 24
-// claimers over 2 keys most are contending at any instant, so a claimer's odds
-// do not improve by waiting, only by trying again. Pacing the retries was
-// measured and made no difference — see the note on maxClaimRetries.
-//
-// One pass reproduced the old behaviour ~40% of the time, so the guard runs
-// several and requires every one to resolve inside the adapter. Measured:
-// bound=3 gives 3-7 exhaustions per 12 passes and never zero; bound=8 gives
-// zero across 90.
+// With many claimers on few keys, two used to pick different jobs of one key:
+// the partial unique index rejected the loser, which retried into the same race
+// and could lose every attempt, returning no jobs while there was work (audit
+// NEW-3). Raising the retry bound from 3 to 8 only made that rarer; on a faster
+// machine this test still failed in up to half its runs. Claimers now compete
+// for one row per key, so none of them collides here.
 func TestJobsPG_CollidingClaimsResolveWithoutContendingOut(t *testing.T) {
 	skipUnlessPostgres(t)
 
@@ -427,8 +416,92 @@ func TestJobsPG_CollidingClaimsResolveWithoutContendingOut(t *testing.T) {
 	}
 
 	if n := rec.count(); n != 0 {
-		t.Fatalf("%d claims gave up after %d attempts across %d passes; the retry bound is too low "+
-			"for this contention and callers get empty results instead of the work",
+		t.Fatalf("%d claims gave up after %d attempts across %d passes; claimers are "+
+			"colliding on a key again and callers get empty results instead of the work",
 			n, maxAttemptsDocumented, iterations)
+	}
+}
+
+// seedKeyed enqueues one job per key, in order, and returns their IDs.
+func seedKeyed(t *testing.T, q *jobssql.Queue, keys ...string) []string {
+	t.Helper()
+	ids := make([]string, len(keys))
+	for i, k := range keys {
+		id, err := q.Enqueue(context.Background(), jobs.Job{Type: "pg.keyed", GroupKey: k})
+		if err != nil {
+			t.Fatalf("enqueue: %v", err)
+		}
+		ids[i] = id
+		time.Sleep(time.Millisecond) // distinct created_at, so the order is fixed
+	}
+	return ids
+}
+
+// While one claimer holds a key's first job, another must move on to a
+// different key, not to the same key's next job. The open transaction stands in
+// for a claim that has locked its row and not committed yet.
+func TestJobsPG_AClaimInProgressHoldsItsWholeKey(t *testing.T) {
+	skipUnlessPostgres(t)
+	ctx := context.Background()
+	db := rawJobsDB(t)
+	const table = "pg_keylock"
+	if err := jobssql.Migrate(ctx, db, "postgres", jobssql.WithTableName(table)); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	q := jobssql.New(db, jobssql.WithTableName(table))
+	ids := seedKeyed(t, q, "a", "a", "b")
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `SELECT 1 FROM "`+table+`" WHERE "id" = $1 FOR UPDATE`, ids[0]); err != nil {
+		t.Fatalf("lock the first job: %v", err)
+	}
+
+	got, err := q.Dequeue(ctx, 1)
+	if err != nil {
+		t.Fatalf("dequeue: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != ids[2] {
+		t.Fatalf("claimed %+v, want key b's job %s: key a is being claimed", got, ids[2])
+	}
+	if got, err := q.Dequeue(ctx, 5); err != nil || len(got) != 0 {
+		t.Fatalf("claimed %+v (err %v), want nothing: a is being claimed and b is running", got, err)
+	}
+
+	// Releasing the lock without claiming must leave key a's first job on offer.
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if got, err := q.Dequeue(ctx, 5); err != nil || len(got) != 1 || got[0].ID != ids[0] {
+		t.Fatalf("claimed %+v (err %v), want key a's first job %s", got, err, ids[0])
+	}
+}
+
+// One key's backlog must not use up a batch: it can contribute only one job, so
+// the rest of the batch belongs to the keys behind it.
+func TestJobsPG_OneKeysBacklogDoesNotCrowdOutOtherKeys(t *testing.T) {
+	skipUnlessPostgres(t)
+	ctx := context.Background()
+	db := rawJobsDB(t)
+	const table = "pg_crowd"
+	if err := jobssql.Migrate(ctx, db, "postgres", jobssql.WithTableName(table)); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	q := jobssql.New(db, jobssql.WithTableName(table))
+	ids := seedKeyed(t, q, "a", "a", "a", "a", "b", "")
+
+	got, err := q.Dequeue(ctx, 3)
+	if err != nil {
+		t.Fatalf("dequeue: %v", err)
+	}
+	claimed := map[string]bool{}
+	for _, j := range got {
+		claimed[j.ID] = true
+	}
+	if len(got) != 3 || !claimed[ids[0]] || !claimed[ids[4]] || !claimed[ids[5]] {
+		t.Fatalf("claimed %+v, want the first job of a, b's job and the unkeyed one", got)
 	}
 }

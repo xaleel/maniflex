@@ -10,8 +10,8 @@ package e2e
 //   - Across concurrent Dequeue transactions on Postgres, neither sees the
 //     other's uncommitted claim, so each takes a job of the same key.
 //
-// The fix ranks candidates with ROW_NUMBER() OVER (PARTITION BY group_key) and
-// claims only rank 1 per key, which closes the batch case on both drivers, and
+// The fix considers only the first ready job of each key (ROW_NUMBER() on SQLite,
+// DISTINCT ON on Postgres), which closes the batch case on both drivers, and
 // adds a partial unique index on (group_key) WHERE status='running' so the
 // concurrency case is refused by the database rather than merely discouraged.
 //
@@ -213,13 +213,15 @@ func TestJobsSQLGroup_ConcurrentWorkersNeverDoubleRunAKey(t *testing.T) {
 					}
 					mu.Unlock()
 
-					// Simulate handling, then complete so the key frees up.
-					if err := q.Ack(ctx, j.ID); err != nil {
-						t.Errorf("ack: %v", err)
-					}
+					// Leave the tracker before Ack, not after: Ack is what frees the
+					// key, so another worker may rightly hold it by the time Ack
+					// returns, and counting this one until then read as a double run.
 					mu.Lock()
 					running[j.GroupKey]--
 					mu.Unlock()
+					if err := q.Ack(ctx, j.ID); err != nil {
+						t.Errorf("ack: %v", err)
+					}
 				}
 			}
 		})

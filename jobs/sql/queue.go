@@ -328,20 +328,10 @@ func (q *Queue) enqueueAt(ctx context.Context, j jobs.Job, at time.Time) (string
 const claimedColumns = `"id","type","payload","trace_id","actor_id","tenant_id","max_retry","priority","not_before","group_key","headers","attempts"`
 
 // maxClaimRetries bounds the Postgres group-collision retry loop (see Dequeue).
-// A collision resolves as soon as the winning transaction commits and its key
-// becomes visible as running, so a retry usually suffices.
-//
-// The bound was 3, which measurement against a real Postgres showed is too few:
-// with 24 claimers over 2 group keys the loop exhausted often enough to surface
-// the raw index violation to the caller in ~40% of runs (audit NEW-3).
-//
-// It is the attempt count that matters, not the pacing. Losing here is
-// structural rather than a synchronisation artifact — with far more claimers
-// than keys, most are contending at any instant, so waiting does not improve a
-// claimer's odds and only another attempt does. Pausing between attempts was
-// tried and measured: a jittered pause left the failure rate unchanged, and one
-// 25x longer still failed at a bound of 3, while raising the bound alone fixed
-// it outright. The pause was dropped rather than kept as decoration.
+// Claimers normally never collide, because dequeuePG offers only the first job
+// of each key; what is left is the case it cannot see, a job that became its
+// key's first after one claimer's snapshot and before another's. A retry
+// resolves that as soon as the winner commits and its key reads as running.
 const maxClaimRetries = 8
 
 // Dequeue claims up to n ready jobs.
@@ -354,13 +344,12 @@ const maxClaimRetries = 8
 // state where none of this batch's jobs are running yet (audit JB-2).
 //
 // Postgres additionally needs FOR UPDATE SKIP LOCKED to keep concurrent
-// claimers off each other's candidates. That still leaves a cross-transaction
-// race: two Dequeues snapshot before either commits, so neither sees the
-// other's claim, and at the LIMIT boundary they can pick different jobs of the
-// same key. The job_queue_group_running partial unique index makes that state
-// impossible — the losing UPDATE fails — and this loop retries it, by which
-// point the winner's key is visible as running and is excluded. SQLite's
-// database-level write lock serialises whole claims, so it never reaches here.
+// claimers off each other's candidates, and offers only the first job of each
+// key so that the row lock works as a lock on the key (see dequeuePG). The
+// job_queue_group_running partial unique index is the guarantee behind both: a
+// claim that would still put a second job of a key into running fails, and this
+// loop retries it. SQLite's database-level write lock serialises whole claims,
+// so it never reaches here.
 func (q *Queue) Dequeue(ctx context.Context, n int) ([]jobs.Job, error) {
 	if n <= 0 {
 		return nil, nil
@@ -492,11 +481,11 @@ func (q *Queue) shouldReclaim(now time.Time) bool {
 // rankedDedup wraps src so it yields every empty-key job plus the single
 // highest-priority job of each non-empty key — the row_number()=1 of its
 // partition. A claim built from it therefore takes at most one job per key,
-// which the WHERE clause alone cannot guarantee (audit JB-2). src is the
-// relation to rank over: the FOR-UPDATE-locked CTE on Postgres, the base-table
-// ready set on SQLite. It must expose "id", "group_key", "priority" and
-// "created_at"; the wrapper re-exposes the last three so callers can order and
-// limit the survivors.
+// which the WHERE clause alone cannot guarantee (audit JB-2). SQLite only:
+// Postgres forbids a window function beside FOR UPDATE, so dequeuePG picks the
+// first job of each key its own way. src must expose "id", "group_key",
+// "priority" and "created_at"; the wrapper re-exposes the last two so callers
+// can order and limit the survivors.
 func rankedDedup(src string) string {
 	return `SELECT "id","priority","created_at" FROM (
         SELECT "id","group_key","priority","created_at",
@@ -508,17 +497,23 @@ func rankedDedup(src string) string {
     WHERE "group_key" = '' OR "rn" = 1`
 }
 
+// dequeuePG claims and returns in one statement.
+//
+// Only the first ready job of each key is a candidate. Every claimer then wants
+// the same row for a key, so whoever locks it holds the key, and SKIP LOCKED
+// moves the others on to a different key. Offering all of a key's jobs instead
+// sent the second claimer to that key's next job: it waited on the first one's
+// index entry, failed, and retried into the same race, until with many workers
+// on few keys it ran out of retries and returned nothing while other keys had
+// work. It also let one key's backlog fill the LIMIT, of which one job was kept.
+//
+// The first-job ordering ends in "id" because claimers must agree on the row.
 func (q *Queue) dequeuePG(ctx context.Context, n int, nowStr, leaseUntil string) ([]jobs.Job, []poisonRow, error) {
 	p := q.newPH()
-	// The dedup runs over the locked set, not the base table: Postgres forbids
-	// FOR UPDATE alongside a window function in one query level, so the CTE
-	// locks candidates first (SKIP LOCKED for throughput) and ROW_NUMBER ranks
-	// what it locked. LIMIT is on the locked set, so a burst of one key can
-	// crowd the batch — acceptable, since that key runs one-at-a-time regardless.
 	// Placeholders are added in the order they appear in the string.
 	query := fmt.Sprintf(`
 WITH "locked" AS (
-    SELECT "id","group_key","priority","created_at" FROM "job_queue"
+    SELECT "id" FROM "job_queue"
     WHERE "status" IN ('enqueued','failed')
       AND "not_before" <= %s
       AND ("lease_until" IS NULL OR "lease_until" < %s)
@@ -526,15 +521,24 @@ WITH "locked" AS (
           SELECT DISTINCT "group_key" FROM "job_queue"
           WHERE "status" = 'running' AND "group_key" != ''
       ))
+      AND ("group_key" = '' OR "id" IN (
+          SELECT DISTINCT ON ("group_key") "id" FROM "job_queue"
+          WHERE "status" IN ('enqueued','failed') AND "group_key" != ''
+            AND "not_before" <= %s
+            AND ("lease_until" IS NULL OR "lease_until" < %s)
+          ORDER BY "group_key", "priority" DESC, "created_at" ASC, "id" ASC
+      ))
     ORDER BY "priority" DESC, "created_at" ASC
     LIMIT %s
     FOR UPDATE SKIP LOCKED
 )
 UPDATE "job_queue"
 SET "status" = 'running', "lease_until" = %s, "attempts" = "attempts" + 1, "updated_at" = %s
-WHERE "id" IN (SELECT "id" FROM (`+rankedDedup(`"locked"`)+`) "deduped")
+WHERE "id" IN (SELECT "id" FROM "locked")
 RETURNING `+claimedColumns,
-		p.Add(nowStr), p.Add(nowStr), p.Add(n),
+		p.Add(nowStr), p.Add(nowStr), // ready: not_before, lease_until
+		p.Add(nowStr), p.Add(nowStr), // first of its key: the same two
+		p.Add(n), // LIMIT
 		p.Add(leaseUntil), p.Add(nowStr),
 	)
 	rows, err := q.db.QueryContext(ctx, q.q(query), p.Args()...)

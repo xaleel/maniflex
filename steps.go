@@ -2846,7 +2846,7 @@ func (s *defaultSteps) streamExportRows(ctx *ServerContext) {
 	}
 	fields := exportColumns(model, ctx)
 
-	if err := streamExport(ctx.Writer, model.Name, format, fields, s.exportRowSeq(ctx, model, lr)); err != nil {
+	if err := streamExport(ctx.Writer, model, format, fields, s.exportRowSeq(ctx, model, lr)); err != nil {
 		ctx.Logger().Warn("export write failed", "error", err.Error())
 	}
 }

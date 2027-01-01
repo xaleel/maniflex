@@ -320,6 +320,13 @@ type ModelConfig struct {
 	// writeonly fields are excluded from the output.
 	ExportEnabled bool
 
+	// ExportRawCSV writes CSV export cells exactly as stored. By default one that a
+	// spreadsheet would run as a formula (it starts with =, +, -, @, a tab or a line
+	// break, and is not a plain number) gets a leading apostrophe, since whoever can
+	// write the record could otherwise run a formula on the computer of whoever
+	// opens the file. Set it for an export that only programs read.
+	ExportRawCSV bool
+
 	// MaxExportRows caps the number of rows the export endpoint will return.
 	// 0 means use DefaultMaxExportRows (100,000). Exports that would exceed
 	// the cap return 413 Request Entity Too Large.

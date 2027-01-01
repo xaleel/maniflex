@@ -75,6 +75,17 @@ Computed fields registered via `Server.AddComputedField` are **not** included
 yet — they require runtime evaluation per row and the export is read-only at
 the storage layer.
 
+## Formula protection
+
+A spreadsheet runs a CSV cell that starts with `=`, `+`, `-` or `@` as a formula, so
+anyone who can write a record could run one on the computer of whoever opens the
+export. Such a cell, or one that starts with a tab or a line break, is written with a
+leading apostrophe: `=1+1` becomes `'=1+1`. Plain numbers such as `-5.25` and
+`+962791234567` are unchanged.
+
+If only programs read the file and need the exact values, turn this off for the model
+with `ExportRawCSV: true`. XLSX marks these cells as text and never needs it.
+
 ## Row cap
 
 `MaxExportRows` (default 100,000) bounds the result. Requests whose filtered

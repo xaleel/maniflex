@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Security (behaviour change):** CSV exports prefix `'` to a cell a spreadsheet would run as a formula (starting with `=`, `+`, `-`, `@`, a tab or a line break, and not a plain number). **Migrate:** set `ModelConfig.ExportRawCSV` if a program reads the file and needs the exact values.
 - **Security (behaviour change):** `DELETE /files/{key}` answers 404 for a key minted for another tenant or user; it deleted their file. **Migrate:** an admin who deletes other users' files there needs a route that calls `Storage.Delete`. The new `FilesConfig.ScopedReads` does the same for `GET`.
 - **Security:** a record could name another principal's file by writing its key differently, such as `./mfxs1/…`, on `LocalStorage`.
 - **Security:** on a model with an `upload:stream` field, a client could upload to that field even when it was `readonly`, `hidden` or `immutable`. It is refused with 422, as a buffered upload is.

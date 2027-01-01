@@ -8,9 +8,11 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ExportFormat selects the wire format the export endpoint produces.
@@ -70,7 +72,29 @@ func exportColumns(model *ModelMeta, ctx *ServerContext) []FieldMeta {
 // rows is pulled one at a time rather than taken as a slice so that a row's map
 // is garbage the moment it has been written, instead of the whole export living
 // in memory at once.
+//
+// A cell a spreadsheet would run as a formula is made text; see csvTextCell.
 func writeExportCSV(w io.Writer, fields []FieldMeta, rows iter.Seq[map[string]any]) error {
+	return writeCSV(w, fields, rows, func(v any) string { return csvTextCell(formatCell(v)) })
+}
+
+// csvPlainNumber matches the signed numbers csvTextCell leaves alone.
+var csvPlainNumber = regexp.MustCompile(`^[+-](\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$`)
+
+// csvTextCell prefixes an apostrophe to a cell that a spreadsheet would run as a
+// formula, which makes it text. Quoting does not: it is undone before the cell is
+// read (audit FILE-6). The full-width signs count as well, since Excel reads them
+// as the ASCII ones under East Asian locales. A plain number is no formula, and
+// prefixing it would turn every negative amount into text.
+func csvTextCell(s string) string {
+	if r, _ := utf8.DecodeRuneInString(s); !strings.ContainsRune("=+-@\t\r\n＝＋－＠", r) || csvPlainNumber.MatchString(s) {
+		return s
+	}
+	return "'" + s
+}
+
+// writeCSV is writeExportCSV with the cells written as cell returns them.
+func writeCSV(w io.Writer, fields []FieldMeta, rows iter.Seq[map[string]any], cell func(any) string) error {
 	cw := csv.NewWriter(w)
 	header := make([]string, len(fields))
 	for i, f := range fields {
@@ -83,7 +107,7 @@ func writeExportCSV(w io.Writer, fields []FieldMeta, rows iter.Seq[map[string]an
 	var werr error
 	for row := range rows {
 		for i, f := range fields {
-			rec[i] = formatCell(row[f.Tags.JSONName])
+			rec[i] = cell(row[f.Tags.JSONName])
 		}
 		if werr = cw.Write(rec); werr != nil {
 			break
@@ -239,13 +263,16 @@ func columnLetter(i int) string {
 // to lock them in before any body bytes flush (the csv.Writer buffers, so
 // without an explicit WriteHeader we'd be at the mercy of the Flush
 // timing and content-type sniffing), then writes the body.
-func streamExport(w http.ResponseWriter, modelName string, format ExportFormat, fields []FieldMeta, rows iter.Seq[map[string]any]) error {
-	fname := fmt.Sprintf("%s-%s", strings.ToLower(modelName), time.Now().UTC().Format("20060102-150405"))
+func streamExport(w http.ResponseWriter, model *ModelMeta, format ExportFormat, fields []FieldMeta, rows iter.Seq[map[string]any]) error {
+	fname := fmt.Sprintf("%s-%s", strings.ToLower(model.Name), time.Now().UTC().Format("20060102-150405"))
 	switch format {
 	case ExportFormatCSV:
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.csv"`, fname))
 		w.WriteHeader(http.StatusOK)
+		if model.Config.ExportRawCSV {
+			return writeCSV(w, fields, rows, formatCell)
+		}
 		return writeExportCSV(w, fields, rows)
 	case ExportFormatXLSX:
 		w.Header().Set("Content-Type",

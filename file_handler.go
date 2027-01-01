@@ -192,6 +192,11 @@ func (fh *fileHandlers) Serve(ctx *ServerContext) http.HandlerFunc {
 			return
 		}
 
+		if fh.config.ScopedReads && !keyInScope(fh.config.KeyScope, ctx, key) {
+			writeFileNotFound(w, key)
+			return
+		}
+
 		if ferr := serveStoredFile(r.Context(), w, r, fh.config.Storage, key); ferr != nil {
 			ctx.logServerError(ferr.Status, ferr.Code, ferr.Message)
 			writeJSONError(w, ferr.Status, ferr.Code, ferr.Message)
@@ -296,6 +301,13 @@ func (fh *fileHandlers) Delete(ctx *ServerContext) http.HandlerFunc {
 			return
 		}
 
+		// Another principal's file is reported as missing, so that the answer does
+		// not say which keys exist (audit FILE-4).
+		if !keyInScope(fh.config.KeyScope, ctx, key) {
+			writeFileNotFound(w, key)
+			return
+		}
+
 		// Delete directly. The previous Exists+Delete sequence was a TOCTOU race:
 		// two concurrent deletes of the same key both passed Exists, then one
 		// hit a successful 204 and the other returned a 500 "DELETE_ERROR".
@@ -303,8 +315,7 @@ func (fh *fileHandlers) Delete(ctx *ServerContext) http.HandlerFunc {
 		// without the extra round-trip.
 		if err := fh.config.Storage.Delete(r.Context(), key); err != nil {
 			if errors.Is(err, ErrFileNotFound) {
-				writeJSONError(w, http.StatusNotFound, "FILE_NOT_FOUND",
-					fmt.Sprintf("file %q not found", key))
+				writeFileNotFound(w, key)
 				return
 			}
 			ctx.logServerError(http.StatusInternalServerError, "DELETE_ERROR", err.Error())
@@ -315,6 +326,10 @@ func (fh *fileHandlers) Delete(ctx *ServerContext) http.HandlerFunc {
 
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+func writeFileNotFound(w http.ResponseWriter, key string) {
+	writeJSONError(w, http.StatusNotFound, "FILE_NOT_FOUND", fmt.Sprintf("file %q not found", key))
 }
 
 // wrapFileMiddleware runs the configured Config.FileMiddleware chain in front

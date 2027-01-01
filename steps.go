@@ -1058,12 +1058,7 @@ func (s *defaultSteps) handleFileKeyReference(ctx *ServerContext, field FieldMet
 // keys that predate it. The check is I/O-free and runs before the Stat, so a
 // cross-principal reference is refused without a storage round-trip.
 func (s *defaultSteps) verifyKeyScope(ctx *ServerContext, field FieldMeta, key string) error {
-	seg, scoped := keyScopeSegmentOf(key)
-	if !scoped {
-		return nil
-	}
-	caller := resolveKeyScope(s.keyScope, ctx)
-	if caller != "" && scopeSegment(caller) == seg {
+	if keyInScope(s.keyScope, ctx, key) {
 		return nil
 	}
 	ctx.Abort(http.StatusForbidden, "FILE_FORBIDDEN",

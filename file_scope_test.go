@@ -75,3 +75,21 @@ func TestResolveKeyScope_UsesHookWhenSet(t *testing.T) {
 		t.Errorf("resolveKeyScope with nil hook = %q, want t (the default)", got)
 	}
 }
+
+// Every spelling a filesystem backend opens as the same file carries the same scope.
+func TestKeyScope_SpellingsOfOneFile(t *testing.T) {
+	scoped := applyKeyScope("t", "uploads/x")
+	for _, key := range []string{
+		scoped, "/" + scoped, "./" + scoped, "a/../" + scoped, "../" + scoped, strings.ToUpper(scoped),
+		strings.Replace(scoped, "/", "//", 1), strings.ReplaceAll(scoped, "/", `\`), `.\` + scoped,
+	} {
+		if seg, ok := keyScopeSegmentOf(key); !ok || seg != scopeSegment("t") {
+			t.Errorf("keyScopeSegmentOf(%q) = %q, %v; want the scope of %q", key, seg, ok, scoped)
+		}
+	}
+	for _, key := range []string{"", ".", "/", "uploads/mfxs1/abc/x", "xmfxs1/abc/x", "mfxs1", "mfxs1//"} {
+		if seg, ok := keyScopeSegmentOf(key); ok {
+			t.Errorf("keyScopeSegmentOf(%q) = %q, want no scope", key, seg)
+		}
+	}
+}

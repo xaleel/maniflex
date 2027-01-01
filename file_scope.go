@@ -18,6 +18,7 @@ package maniflex
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"path"
 	"strings"
 )
 
@@ -71,7 +72,13 @@ func applyKeyScope(scope, key string) string {
 
 // keyScopeSegmentOf returns the embedded scope segment of a scoped key, or
 // ("", false) when the key carries no scope marker (legacy or anonymous).
+//
+// It reads the key the way a filesystem backend will, or "./mfxs1/…" would pass as
+// unscoped and open the same file. Case and backslashes are folded on every
+// platform, as LocalStorage's reserved names are: a key must not change meaning
+// when an application moves.
 func keyScopeSegmentOf(key string) (string, bool) {
+	key = path.Clean("/" + strings.ReplaceAll(strings.ToLower(key), `\`, "/"))[1:]
 	if !strings.HasPrefix(key, keyScopePrefix) {
 		return "", false
 	}
@@ -81,4 +88,15 @@ func keyScopeSegmentOf(key string) (string, bool) {
 		return "", false
 	}
 	return rest[:i], true
+}
+
+// keyInScope reports whether the caller may act on key: whether it was minted for
+// them, or for nobody in particular.
+func keyInScope(fn func(*ServerContext) string, ctx *ServerContext, key string) bool {
+	seg, scoped := keyScopeSegmentOf(key)
+	if !scoped {
+		return true
+	}
+	caller := resolveKeyScope(fn, ctx)
+	return caller != "" && scopeSegment(caller) == seg
 }

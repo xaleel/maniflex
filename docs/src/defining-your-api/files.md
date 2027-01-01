@@ -459,6 +459,17 @@ v0.2.3 carry no scope marker and are likewise left to the existence check, so
 upgrading breaks no reference to an already-stored key — the guarantee holds for
 every key minted under a principal from v0.2.3 on.
 
+`DELETE /files/{key}` applies the same rule: another principal's key answers `404`,
+as a missing one does. That includes an administrator, whose own scope it is not;
+delete such a file through its record, or through your own route and
+`Storage.Delete`.
+
+`GET /files/{key}` does not by default, because `LocalStorage` serves
+`file_acl:public` and `file_acl:signed` files through it, to readers who did not
+upload them. If yours serves only private files, set `FilesConfig.ScopedReads` and
+it answers `404` too. The per-model attachment route needs neither: it checks access
+to the record.
+
 ## Direct-to-storage uploads (`upload:presigned`)
 
 By default an upload travels client → app → storage, and the app holds the whole

@@ -173,6 +173,15 @@ type FilesConfig struct {
 	// differently, override KeyScope to read whatever both share.
 	KeyScope func(ctx *ServerContext) string
 
+	// ScopedReads makes GET /files/* answer 404 for a key minted for another
+	// principal, as DELETE /files/* always does. See KeyScope.
+	//
+	// It is off by default because a backend that cannot sign, such as
+	// LocalStorage, serves mfx:"file_acl:public" and "file_acl:signed" files
+	// through this route, to readers who did not upload them. Turn it on if yours
+	// serves only private files. A key with no scope is readable either way.
+	ScopedReads bool
+
 	// BeforeMiddlewares run before the standalone /files endpoints (POST /files,
 	// GET /files/*, DELETE /files/*) with the supplied pipeline middleware
 	// chain. Middlewares run in slice order; any that sets ctx.Response

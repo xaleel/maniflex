@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Security (behaviour change):** `DELETE /files/{key}` answers 404 for a key minted for another tenant or user; it deleted their file. **Migrate:** an admin who deletes other users' files there needs a route that calls `Storage.Delete`. The new `FilesConfig.ScopedReads` does the same for `GET`.
+- **Security:** a record could name another principal's file by writing its key differently, such as `./mfxs1/…`, on `LocalStorage`.
 - **Security:** on a model with an `upload:stream` field, a client could upload to that field even when it was `readonly`, `hidden` or `immutable`. It is refused with 422, as a buffered upload is.
 - **Bugfix:** on such a model, a multipart request that repeated a file part, or was refused midway, left temp files on the server's disk for good, and a repeated `upload:stream` part left stray objects in storage. The last part still wins.
 - **Bugfix:** `RotateEncryptionKey` no longer overwrites a client's concurrent change to an encrypted field with the value it read before, or stops at a row deleted meanwhile. Each row is now written in a transaction of its own.

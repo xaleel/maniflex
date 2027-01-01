@@ -506,6 +506,10 @@ type ServerContext struct {
 	// leaves them alone instead of re-processing the key it wrote as a reference
 	// (which would cost a redundant Stat). Populated via markStreamedFile.
 	streamedFileFields map[string]string
+
+	// responseBroken says a streamed body failed partway, after its status went out.
+	// dispatch then drops the connection instead of ending the response cleanly.
+	responseBroken bool
 }
 
 // storedFile pairs an object key with the storage backend it was written to, so

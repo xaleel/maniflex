@@ -254,6 +254,12 @@ func (h *handlers) dispatchWith(w http.ResponseWriter, r *http.Request, meta *Mo
 			slog.String("op", string(op)))
 		return
 	}
+	if ctx.responseBroken {
+		// The 200 and part of the body are out. Returning would end the response
+		// cleanly, and the client would take the part for the whole (audit FILE-11).
+		// This drops the connection instead, and net/http does not log it.
+		panic(http.ErrAbortHandler)
+	}
 	writeResponse(w, ctx)
 }
 

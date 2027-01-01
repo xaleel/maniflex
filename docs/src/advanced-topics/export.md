@@ -94,6 +94,9 @@ suggestion to tighten the filters; no partial data is written. Increase the
 cap if you have a deliberate need; consider an async job (`pkg/jobs`) for
 multi-million-row exports.
 
+An export that fails after it has started cannot change its status any more, so the
+server drops the connection: the client sees a failed download, not a short file.
+
 ## Concurrency cap
 
 An export reads its whole result set into memory and holds it until the last

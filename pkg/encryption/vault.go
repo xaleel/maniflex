@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -108,7 +109,16 @@ func (v *VaultKeyProvider) httpClient() *http.Client {
 	return client
 }
 
+// vaultKeyName is what Vault itself allows as a Transit key name. Anything else would
+// change the request's path, and Decrypt takes the name from the stored value (audit
+// FILE-10). Escaping it is not enough: servers and proxies decode %2F.
+var vaultKeyName = regexp.MustCompile(`^\w([\w.-]*\w)?$`)
+
 func (v *VaultKeyProvider) endpoint(action, keyID string) (string, error) {
+	if !vaultKeyName.MatchString(keyID) {
+		return "", fmt.Errorf("vault: invalid key name %q: use letters, digits, '_', '-' and '.', "+
+			"starting and ending with a letter, digit or '_'", keyID)
+	}
 	base, err := url.Parse(v.Address)
 	if err != nil || base.Scheme == "" || base.Host == "" {
 		return "", fmt.Errorf("vault: invalid Address %q", v.Address)

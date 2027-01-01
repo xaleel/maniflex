@@ -126,7 +126,8 @@ server := maniflex.New(maniflex.Config{
 })
 ```
 
-`keyID` maps to a Vault Transit key name; the plaintext is sent to
+`keyID` maps to a Vault Transit key name (letters, digits, `_`, `-` and `.`, starting
+and ending with a letter, digit or `_`; anything else is an error); the plaintext is sent to
 `/v1/{mount}/encrypt/{keyID}` and Vault returns its own
 `vault:v1:...` ciphertext, which the provider embeds in the envelope.
 A Vault key rotation is transparent — Vault decrypts ciphertexts

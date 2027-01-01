@@ -168,3 +168,43 @@ func TestVaultKeyProviderNegativeTimeoutLeavesDeadlineToContext(t *testing.T) {
 		t.Fatal("negative Timeout unexpectedly added a deadline")
 	}
 }
+
+// Audit FILE-10: the key name went into the request path as it was. Decrypt reads it
+// from the stored value, so whoever could write the database could send the
+// provider's token, in a POST, to another Vault endpoint.
+func TestVaultKeyProviderRefusesKeyNamesThatChangeThePath(t *testing.T) {
+	var paths []string
+	kp := &VaultKeyProvider{
+		Address: "https://vault.test", Token: "t",
+		Client: &http.Client{Transport: vaultRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			paths = append(paths, req.URL.EscapedPath())
+			return vaultResponse(req, `{"data":{"ciphertext":"vault:v1:x","plaintext":"eA==","hmac":"vault:v1:y"}}`), nil
+		})},
+	}
+	ctx := context.Background()
+	calls := map[string]func(string) error{
+		"encrypt": func(id string) error { _, err := kp.Encrypt(ctx, id, []byte("x")); return err },
+		"decrypt": func(id string) error {
+			_, err := kp.Decrypt(ctx, buildVaultEnvelope(id, []byte("vault:v1:x")))
+			return err
+		},
+		"hmac": func(id string) error { _, err := kp.HMAC(ctx, id, []byte("x")); return err },
+	}
+	for action, call := range calls {
+		for _, id := range []string{
+			"", ".", "..", "../keys/other/config", "a/b", "a/../b", "..%2fkeys", "a%2Fb", "a?x=1", "a#b", `a\b`, "a b", "a\n", "é",
+			".hidden", "a.", "-a",
+		} {
+			paths = nil
+			if err := call(id); err == nil || len(paths) != 0 {
+				t.Errorf("%s with key %q: error %v, requests %v; want a refusal and no request", action, id, err, paths)
+			}
+		}
+		for _, id := range []string{"patient-pii", "a", "A_1.b-2", "v2"} {
+			paths = nil
+			if err := call(id); err != nil || len(paths) != 1 || paths[0] != "/v1/transit/"+action+"/"+id {
+				t.Errorf("%s with key %q: error %v, requests %v", action, id, err, paths)
+			}
+		}
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -320,5 +321,36 @@ func TestExportWriters_NoRows(t *testing.T) {
 	}
 	if _, err := zip.NewReader(bytes.NewReader(xlsxBuf.Bytes()), int64(xlsxBuf.Len())); err != nil {
 		t.Errorf("empty XLSX export is not a valid zip: %v", err)
+	}
+}
+
+// failAfter accepts limit bytes and fails from then on.
+type failAfter struct{ limit int }
+
+func (w *failAfter) Write(p []byte) (int, error) {
+	if w.limit -= len(p); w.limit < 0 {
+		return 0, errors.New("disk full")
+	}
+	return len(p), nil
+}
+
+// Wherever the writing fails, the export says so. The end of an XLSX is only written
+// when the ZIP is closed, and that error was dropped: the short file looked complete.
+func TestExport_AWriteFailureIsReportedWhereverItHappens(t *testing.T) {
+	fields := []FieldMeta{{Tags: FieldTags{JSONName: "id"}}, {Tags: FieldTags{JSONName: "name"}}}
+	rows := []map[string]any{{"id": "1", "name": "first"}, {"id": "2", "name": "second"}}
+	for name, write := range map[string]func(io.Writer, []FieldMeta, iter.Seq[map[string]any]) error{
+		"csv": writeExportCSV, "xlsx": writeExportXLSX,
+	} {
+		var whole bytes.Buffer
+		if err := write(&whole, fields, seqOf(rows)); err != nil {
+			t.Fatal(err)
+		}
+		for limit := range whole.Len() {
+			if err := write(&failAfter{limit}, fields, seqOf(rows)); err == nil {
+				t.Errorf("%s: writing failed after %d of %d bytes, and no error was returned", name, limit, whole.Len())
+				break
+			}
+		}
 	}
 }

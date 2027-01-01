@@ -148,7 +148,6 @@ func formatCell(v any) string {
 // maintain — slightly larger files, much simpler writer.
 func writeExportXLSX(w io.Writer, fields []FieldMeta, rows iter.Seq[map[string]any]) error {
 	zw := zip.NewWriter(w)
-	defer zw.Close()
 
 	// [Content_Types].xml — tells Excel what each part of the zip is.
 	if err := writeZipFile(zw, "[Content_Types].xml", xlsxContentTypes); err != nil {
@@ -171,7 +170,11 @@ func writeExportXLSX(w io.Writer, fields []FieldMeta, rows iter.Seq[map[string]a
 	if err != nil {
 		return err
 	}
-	return writeXLSXSheet(sheet, fields, rows)
+	if err := writeXLSXSheet(sheet, fields, rows); err != nil {
+		return err
+	}
+	// Close writes what is still buffered and the ZIP's index, so it can fail too.
+	return zw.Close()
 }
 
 func writeZipFile(zw *zip.Writer, name, body string) error {

@@ -913,9 +913,11 @@ origin, where the parameters would be unsigned, so honouring a caller-chosen
 `ResponseContentType` over stored bytes would be a stored-XSS vector. S3's are
 safe because they sit inside the signature.
 
-Options set on a signed URL are not reachable from `mfx:"file_acl:signed"`,
-which still mints a URL with the configured TTL and nothing else. Call
-`FileStorage.URL` yourself where you need the overrides.
+`file_acl:signed` and `file_acl:public` links set the TTL, and `Download` unless every
+type in the field's `accept` list is safe to open in a browser: PNG, JPEG, GIF, WebP,
+BMP, icon, PDF or plain text. `accept:image/*` is not, since it includes SVG, which can
+carry scripts. A file linked as a download still works in an `<img>` or `<video>`.
+Call `FileStorage.URL` yourself where you need the other overrides.
 
 ### Optional: `RangeRetriever`
 

@@ -6,7 +6,9 @@ package e2e
 //	go test ./e2e/ -run TestFileLinks
 
 import (
+	"context"
 	"net/http"
+	"net/url"
 	"testing"
 	"time"
 
@@ -47,4 +49,49 @@ func TestFileLinks_UploadURLLifetime(t *testing.T) {
 			t.Errorf("%s: lasts %v, error %v; want %v", name, got, err, c.want)
 		}
 	}
+}
+
+// linkStorage answers URL with the options it was given.
+type linkStorage struct{ *testutil.MemoryStorage }
+
+func (linkStorage) URL(_ context.Context, key string, o maniflex.PresignURLOptions) (string, error) {
+	return "https://s.test/" + key + "?disposition=" + url.QueryEscape(o.ContentDisposition()) + "&ttl=" + o.TTL.String(), nil
+}
+
+func TestFileLinks_OnlySafeTypesOpenInTheBrowser(t *testing.T) {
+	t.Parallel()
+	store := testutil.NewMemoryStorage()
+	srv := testutil.NewServer(t, testutil.Options{Models: []any{LinkDoc{}}, FileStorage: linkStorage{store}})
+	png := testutil.FileUpload{Filename: "a.png", ContentType: "image/png", Body: []byte("x")}
+	key := testutil.Field(t, srv.POSTMultipart("/files", nil, map[string]testutil.FileUpload{"file": png}).Data(), "key")
+	txt := testutil.FileUpload{Filename: "a.txt", ContentType: "text/plain", Body: []byte("x")}
+	txtKey := testutil.Field(t, srv.POSTMultipart("/files", nil, map[string]testutil.FileUpload{"file": txt}).Data(), "key")
+	doc := srv.POST("/link_docs", map[string]any{
+		"any": key, "image": key, "mixed": key, "safe": key, "safe_pub": txtKey,
+		"list": []string{key, key}, "safes": []string{key}, "private": key, "direct": key,
+	})
+	doc.AssertStatus(http.StatusCreated)
+	data := srv.GET("/link_docs/" + doc.ID()).Data()
+	check := func(name string, link any, disposition, ttl string) {
+		t.Helper()
+		u, err := url.Parse(link.(string))
+		if err != nil || u.Host != "s.test" {
+			t.Fatalf("%s is not a link: %v", name, link)
+		}
+		if got := u.Query().Get("disposition"); got != disposition {
+			t.Errorf("%s: disposition %q, want %q", name, got, disposition)
+		}
+		if got := u.Query().Get("ttl"); got != ttl {
+			t.Errorf("%s: ttl %s, want %s", name, got, ttl)
+		}
+	}
+	check("any", data["any"], "attachment", "1h0m0s")
+	check("image", data["image"], "attachment", "1h0m0s")
+	check("mixed", data["mixed"], "attachment", "0s")
+	check("safe", data["safe"], "", "1h0m0s")
+	check("safe_pub", data["safe_pub"], "", "0s")
+	for _, link := range data["list"].([]any) {
+		check("list", link, "attachment", "1h0m0s")
+	}
+	check("safes", data["safes"].([]any)[0], "", "1h0m0s")
 }

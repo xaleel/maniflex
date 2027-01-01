@@ -3472,7 +3472,7 @@ func (s *defaultSteps) rewriteFileACL(goCtx context.Context, model *ModelMeta, r
 		// A FileKeys column rewrites every key in place, so the array a client
 		// reads is URLs throughout rather than URLs-or-keys depending on shape.
 		if f.Type == fileKeysType {
-			s.rewriteFileACLList(goCtx, f, row, ttl)
+			s.rewriteFileACLList(goCtx, f, row, fileLinkOptions(f, ttl))
 			continue
 		}
 
@@ -3480,7 +3480,7 @@ func (s *defaultSteps) rewriteFileACL(goCtx context.Context, model *ModelMeta, r
 		if key == "" {
 			continue
 		}
-		u, err := s.storage.URL(goCtx, key, PresignURLOptions{TTL: ttl})
+		u, err := s.storage.URL(goCtx, key, fileLinkOptions(f, ttl))
 		if err != nil {
 			// Log and leave the raw key — URL rewrite is best-effort.
 			continue
@@ -3489,12 +3489,27 @@ func (s *defaultSteps) rewriteFileACL(goCtx context.Context, model *ModelMeta, r
 	}
 }
 
+// fileLinkOptions makes a link that downloads the file, unless the field accepts only
+// types a browser can display without running anything. The backend serves the file
+// under whatever type its uploader declared, so an HTML or SVG file would otherwise
+// run as a page on the storage's origin (audit FILE-8). The stored type is not
+// looked at: that would be a request to the backend for every file of a list.
+func fileLinkOptions(f FieldMeta, ttl time.Duration) PresignURLOptions {
+	opts := PresignURLOptions{TTL: ttl, Download: len(f.Tags.Accept) == 0}
+	for _, accepted := range f.Tags.Accept {
+		if !inlineSafeContentType(accepted) {
+			opts.Download = true
+		}
+	}
+	return opts
+}
+
 // rewriteFileACLList rewrites each key of a FileKeys column to a URL.
 //
 // Best-effort per key, matching the single-key path: a key whose URL cannot be
 // built stays a raw key rather than dropping out of the array, so the array
 // keeps its length and its order either way.
-func (s *defaultSteps) rewriteFileACLList(goCtx context.Context, f FieldMeta, row map[string]any, ttl time.Duration) {
+func (s *defaultSteps) rewriteFileACLList(goCtx context.Context, f FieldMeta, row map[string]any, opts PresignURLOptions) {
 	keys, ok := toFileKeys(row[f.Tags.JSONName])
 	if !ok || len(keys) == 0 {
 		return
@@ -3505,7 +3520,7 @@ func (s *defaultSteps) rewriteFileACLList(goCtx context.Context, f FieldMeta, ro
 		if key == "" {
 			continue
 		}
-		if u, err := s.storage.URL(goCtx, key, PresignURLOptions{TTL: ttl}); err == nil {
+		if u, err := s.storage.URL(goCtx, key, opts); err == nil {
 			out[i] = u
 		}
 	}

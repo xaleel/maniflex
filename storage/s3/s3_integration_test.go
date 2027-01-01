@@ -76,7 +76,7 @@ func TestS3Integration_RoundTrip(t *testing.T) {
 	if err := store.Store(ctx, key, bytes.NewReader(content), maniflex.FileMeta{
 		ContentType: "text/plain",
 		Size:        int64(len(content)),
-		Filename:    "round-trip.txt",
+		Filename:    "original.txt",
 	}); err != nil {
 		t.Fatalf("Store: %v", err)
 	}
@@ -86,12 +86,15 @@ func TestS3Integration_RoundTrip(t *testing.T) {
 		t.Fatalf("Retrieve: %v", err)
 	}
 	defer rc.Close()
+	if stat, err := store.Stat(ctx, key); err != nil || stat != meta {
+		t.Errorf("Stat = %+v, error %v; want %+v", stat, err, meta)
+	}
 	got, _ := io.ReadAll(rc)
 	if !bytes.Equal(got, content) {
 		t.Errorf("content mismatch")
 	}
-	if meta.Filename != "round-trip.txt" {
-		t.Errorf("Filename: got %q want round-trip.txt", meta.Filename)
+	if meta.Filename != "original.txt" {
+		t.Errorf("Filename: got %q want original.txt", meta.Filename)
 	}
 }
 

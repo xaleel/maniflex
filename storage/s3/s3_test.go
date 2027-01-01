@@ -65,10 +65,12 @@ func (f *fakeS3) GetObject(_ context.Context, in *awss3.GetObjectInput, _ ...fun
 }
 
 func (f *fakeS3) HeadObject(_ context.Context, in *awss3.HeadObjectInput, _ ...func(*awss3.Options)) (*awss3.HeadObjectOutput, error) {
-	if _, ok := f.objects[*in.Key]; !ok {
+	o, ok := f.objects[*in.Key]
+	if !ok {
 		return nil, &s3types.NotFound{}
 	}
-	return &awss3.HeadObjectOutput{}, nil
+	size := int64(len(o.body))
+	return &awss3.HeadObjectOutput{ContentType: strPtrOrNil(o.contentType), ContentLength: &size, Metadata: o.metadata}, nil
 }
 
 func (f *fakeS3) DeleteObject(_ context.Context, in *awss3.DeleteObjectInput, _ ...func(*awss3.Options)) (*awss3.DeleteObjectOutput, error) {
@@ -477,3 +479,32 @@ var _ = strings.TrimSpace
 
 // awsv2 reference to keep import alive when tests don't otherwise use it.
 var _ = awsv2.String
+
+// Audit FILE-11: Stat looked the filename up under a name Store does not use, so it
+// was always empty.
+func TestStat_ReturnsWhatRetrieveDoes(t *testing.T) {
+	s, fake := newStore(Config{Bucket: "b", Region: "r"})
+	ctx := context.Background()
+	for _, meta := range []maniflex.FileMeta{
+		{Filename: "report.txt", ContentType: "text/plain", Size: 2}, {ContentType: "text/plain", Size: 2},
+	} {
+		if err := s.Store(ctx, "dir/key.bin", strings.NewReader("hi"), meta); err != nil {
+			t.Fatal(err)
+		}
+		rc, want, err := s.Retrieve(ctx, "dir/key.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rc.Close()
+		if got, err := s.Stat(ctx, "dir/key.bin"); err != nil || got != want {
+			t.Errorf("Stat = %+v, error %v; want %+v", got, err, want)
+		}
+	}
+	// An object stored by other means may use the name Stat used to look for.
+	obj := fake.objects["dir/key.bin"]
+	obj.metadata = map[string]string{"filename": "theirs.txt"}
+	fake.objects["dir/key.bin"] = obj
+	if got, err := s.Stat(ctx, "dir/key.bin"); err != nil || got.Filename != "theirs.txt" {
+		t.Errorf("Stat = %+v, error %v; want theirs.txt", got, err)
+	}
+}

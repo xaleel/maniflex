@@ -343,8 +343,13 @@ func (s *S3Storage) Stat(ctx context.Context, key string) (maniflex.FileMeta, er
 	if out.ContentType != nil {
 		meta.ContentType = *out.ContentType
 	}
-	if out.Metadata != nil {
+	// As Retrieve reports it, or under the plain name that an object stored by other
+	// means may use.
+	if meta.Filename = decodeMeta(out.Metadata).Filename; meta.Filename == "" {
 		meta.Filename = out.Metadata["filename"]
+	}
+	if meta.Filename == "" {
+		meta.Filename = basename(key)
 	}
 	return meta, nil
 }

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Bugfix:** `Stat` in `storage/s3` returns the original filename; it was always empty.
 - **Bugfix (behaviour change):** `LocalStorage` links for `file_acl:public` and `signed` fields include `Config.PathPrefix`, such as `/api/files/…`, and escape the key. They were `/files/…`, which answered 404. **Migrate:** remove any prefix your client adds itself.
 - **Bugfix:** `LocalStorage` replaces a file only once the new one is complete. A failed upload to a key that existed deleted the old file, and a download during one got part of it.
 - **Bugfix (behaviour change):** sorting by an `encrypted` field, or using one in `/aggregate`, returns 400 as filtering does, and the OpenAPI document no longer offers it. The order was random, and `group_by` returned ciphertext.

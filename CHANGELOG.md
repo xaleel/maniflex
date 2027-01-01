@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Security (behaviour change):** a presigned upload URL lasts at most 1 hour unless the new `FilesConfig.PresignUploadTTL` says otherwise. It lasted as long as `SignedURLTTL`, and its holder can overwrite the file until it expires. **Migrate:** set `PresignUploadTTL` if uploads need longer.
 - **Security:** `storage/s3` presigned uploads are bound to the declared content type; any type was accepted, and the object was stored without one. `fields` in the `upload-url` response now has a `Content-Type` entry. **Check:** the client must send every entry of `fields`, as documented.
 - **Bugfix:** an export that fails partway drops the connection, so the client sees a failed download. It used to end normally, and the short file looked complete.
 - **Security (behaviour change):** CSV exports prefix `'` to a cell a spreadsheet would run as a formula (starting with `=`, `+`, `-`, `@`, a tab or a line break, and not a plain number). **Migrate:** set `ModelConfig.ExportRawCSV` if a program reads the file and needs the exact values.

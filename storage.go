@@ -118,6 +118,12 @@ type FilesConfig struct {
 	// for mfx:"file_acl:signed" fields. Default: DefaultFileSignedURLTTL (1 hour).
 	SignedURLTTL time.Duration
 
+	// PresignUploadTTL is how long a URL from POST /{model}/{field}/upload-url stays
+	// usable. Whoever holds one can write its key again until then, so keep it as
+	// short as your clients' uploads allow. Unset, it is SignedURLTTL, but never more
+	// than an hour.
+	PresignUploadTTL time.Duration
+
 	// MaxUploadBytes caps the total size of a multipart/form-data request — every
 	// part summed, not per file. A request over the ceiling is rejected with
 	// 413 BODY_TOO_LARGE as it streams, before anything is written to disk.
@@ -379,7 +385,7 @@ type PresignUploadOptions struct {
 //
 // It authorises one key, not one write. Nothing spends it, so until ExpiresAt
 // passes its holder can write that key again — overwriting bytes a record
-// already points at. FilesConfig.SignedURLTTL is what shortens that window.
+// already points at. FilesConfig.PresignUploadTTL is what shortens that window.
 type PresignedUpload struct {
 	// URL is where the client sends the upload.
 	URL string `json:"url"`

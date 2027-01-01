@@ -187,6 +187,7 @@ Configure the signed-URL lifetime once on `Config`:
 maniflex.New(maniflex.Config{
     FilesConfig: maniflex.FilesConfig{
         SignedURLTTL: 15 * time.Minute, // default: 1h
+        PresignUploadTTL: 10 * time.Minute, // default: SignedURLTTL, at most 1h
     },
 })
 ```
@@ -549,13 +550,11 @@ this; it is a property of signed URLs rather than of this framework.
 Three things bound it. The key is minted server-side, so a replay can only
 rewrite *that* object and cannot reach another. The mint route is authenticated,
 so the window opens only for callers you already trust with the write. And
-`expires_at` in the response is the hard edge — set by `FilesConfig.SignedURLTTL`,
-default **1 hour**.
+`expires_at` in the response is the hard edge — set by `FilesConfig.PresignUploadTTL`. Left unset, it
+is `SignedURLTTL`, but never more than **1 hour**.
 
 An hour is generous for a capability that stays live after the upload finishes.
-Shorten it if your clients upload promptly — but note the same knob bounds signed
-*downloads*, so the two cannot be tuned apart; pick the shorter requirement. If
-the bytes must be immutable once written, verify them at ③ and copy the object to
+Shorten it if your clients upload promptly. If the bytes must be immutable once written, verify them at ③ and copy the object to
 a key the client was never authorised for.
 
 **Auth applies.** The mint route runs `Auth → handler → Response`, so whatever

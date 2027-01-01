@@ -164,12 +164,16 @@ func (h *handlers) uploadKey(ctx *ServerContext, req presignUploadRequest) strin
 	return applyKeyScope(resolveKeyScope(h.cfg.FilesConfig.KeyScope, ctx), gen(ctx, hdr))
 }
 
-// presignTTL is how long a minted authorisation lasts. It reuses
-// FilesConfig.SignedURLTTL — the same knob that bounds a signed download — since
-// both answer "how long may this one handle to one object stay usable".
+// presignTTL is how long a minted authorisation lasts: FilesConfig.PresignUploadTTL,
+// or SignedURLTTL up to DefaultFileSignedURLTTL. A download link made to last for
+// days did the same for every upload, which can overwrite the object for as long
+// (audit FILE-9).
 func (h *handlers) presignTTL() time.Duration {
-	if ttl := h.cfg.FilesConfig.SignedURLTTL; ttl > 0 {
+	if ttl := h.cfg.FilesConfig.PresignUploadTTL; ttl > 0 {
 		return ttl
+	}
+	if ttl := h.cfg.FilesConfig.SignedURLTTL; ttl > 0 {
+		return min(ttl, DefaultFileSignedURLTTL)
 	}
 	return DefaultFileSignedURLTTL
 }

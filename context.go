@@ -1069,7 +1069,7 @@ func (a *ModelAccessor) Create(data map[string]any, opts ...WriteOption) (map[st
 			data[col] = v
 		}
 	}
-	if err := encryptForWrite(a.ctx, a.keyProvider, a.meta, data); err != nil {
+	if err := encryptForWrite(a.ctx, a.keyProvider, a.meta, data, true); err != nil {
 		return nil, err
 	}
 	row, err := a.exec.Create(a.ctx, a.meta, data)
@@ -1099,7 +1099,7 @@ func (a *ModelAccessor) Update(id string, data map[string]any, opts ...WriteOpti
 	if err := a.inScope(id); err != nil {
 		return nil, err
 	}
-	if err := encryptForWrite(a.ctx, a.keyProvider, a.meta, data); err != nil {
+	if err := encryptForWrite(a.ctx, a.keyProvider, a.meta, data, false); err != nil {
 		return nil, err
 	}
 	row, err := a.exec.Update(a.ctx, a.meta, id, data)

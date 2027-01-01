@@ -555,3 +555,88 @@ func TestEncryption_ConcurrentDuplicateCannotBypassRotation(t *testing.T) {
 		t.Fatalf("rotation result = %#v, error = %v", rotated.report, rotated.err)
 	}
 }
+
+type encNullable struct {
+	maniflex.BaseModel
+	SSN *string `json:"ssn" db:"ssn" mfx:"encrypted,unique"`
+}
+
+// Audit FILE-3: a null cleared the column and left its digest, which is what the
+// unique index is on. The value stayed taken by a record that no longer had it.
+func TestEncryption_NullReleasesTheUniqueValue(t *testing.T) {
+	t.Setenv("TESTENC_KEY_DEFAULT", testEncKey)
+	srv := testutil.NewServer(t, testutil.Options{
+		Models: []any{encNullable{}}, KeyProvider: &encryption.EnvKeyProvider{Prefix: "TESTENC_KEY"},
+	})
+	const path = "/enc_nullables"
+	first := srv.POST(path, map[string]any{"ssn": "111"})
+	first.AssertStatus(http.StatusCreated)
+	srv.POST(path, map[string]any{"ssn": "111"}).AssertStatus(http.StatusConflict)
+
+	cleared := srv.PATCH(path+"/"+first.ID(), map[string]any{"ssn": nil})
+	cleared.AssertStatus(http.StatusOK)
+	if v, ok := cleared.Data()["ssn"]; v != nil || !ok {
+		t.Errorf("ssn = %v (present %v) after null, want null", v, ok)
+	}
+	second := srv.POST(path, map[string]any{"ssn": "111"})
+	second.AssertStatus(http.StatusCreated)
+	srv.PATCH(path+"/"+first.ID(), map[string]any{"ssn": "111"}).AssertStatus(http.StatusConflict)
+
+	// Any number of records may hold none, however they came to.
+	srv.PATCH(path+"/"+second.ID(), map[string]any{"ssn": nil}).AssertStatus(http.StatusOK)
+	srv.POST(path, map[string]any{"ssn": nil}).AssertStatus(http.StatusCreated)
+	srv.POST(path, map[string]any{}).AssertStatus(http.StatusCreated)
+	srv.POST(path, map[string]any{}).AssertStatus(http.StatusCreated)
+}
+
+// A nullable encrypted field holds a pointer. What was encrypted on create was the
+// pointer's address, so the value was lost; and what was stored came back as
+// ciphertext, or was passed over by a rotation that reported itself complete.
+func TestEncryption_NullableFieldRoundTrips(t *testing.T) {
+	t.Setenv("TESTENC_KEY_DEFAULT", testEncKey)
+	srv := testutil.NewServer(t, testutil.Options{
+		Models: []any{encNullable{}}, KeyProvider: &encryption.EnvKeyProvider{Prefix: "TESTENC_KEY", IndexKeyID: "default"},
+	})
+	server := srv.ManiflexServer()
+	const path = "/enc_nullables"
+	expect := func(when, id string, want any) {
+		t.Helper()
+		if got := srv.GET(path + "/" + id).Data()["ssn"]; got != want {
+			t.Errorf("%s: read %v, want %v", when, got, want)
+		}
+		for _, row := range srv.GET(path).DataList() {
+			if row := row.(map[string]any); row["id"] == id && row["ssn"] != want {
+				t.Errorf("%s: listed %v, want %v", when, row["ssn"], want)
+			}
+		}
+	}
+	created := srv.POST(path, map[string]any{"ssn": "111"})
+	created.AssertStatus(http.StatusCreated)
+	id := created.ID()
+	if got := created.Data()["ssn"]; got != "111" {
+		t.Errorf("created %v, want 111", got)
+	}
+	expect("after create", id, "111")
+	srv.PATCH(path+"/"+id, map[string]any{"ssn": "222"}).AssertStatus(http.StatusOK)
+	expect("after update", id, "222")
+
+	// The typed API writes through a record too.
+	bg := maniflex.NewBackground(context.Background(), server.DB(), server.Registry())
+	bg.SetKeyProvider(server.KeyProvider())
+	ssn := "333"
+	typed, err := maniflex.Create(bg, &encNullable{SSN: &ssn})
+	if err != nil || typed.SSN == nil || *typed.SSN != ssn {
+		t.Fatalf("typed create: %+v, error %v; want %s", typed, err, ssn)
+	}
+	expect("after typed create", typed.ID, ssn)
+	typed.SSN = nil
+	if typed, err = maniflex.Update(bg, typed.ID, typed); err != nil || typed.SSN != nil {
+		t.Errorf("typed update to nil: %+v, error %v", typed, err)
+	}
+
+	report, err := maniflex.RotateEncryptionKey(context.Background(), server, "encNullable", "default", "default")
+	if err != nil || report != 1 {
+		t.Errorf("rotated %d rows, error %v; want the one that holds a value", report, err)
+	}
+	expect("after rotation", id, "222")
+}

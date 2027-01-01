@@ -181,7 +181,7 @@ Email string `json:"email" mfx:"encrypted,unique"`
 | Column | Type | Purpose |
 |---|---|---|
 | `email` | TEXT | the `enc:<base64>` envelope |
-| `email_hmac` | TEXT UNIQUE | a keyed HMAC of the plaintext |
+| `email_hmac` | TEXT UNIQUE | a keyed HMAC of the plaintext, or `null:<uuid>` for a null |
 
 On every write, the DB step calls `KeyProvider.HMAC` with `IndexKeyID` and
 stores the result in the companion. The index key must be dedicated to this

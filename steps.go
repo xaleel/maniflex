@@ -2118,7 +2118,7 @@ func (s *defaultSteps) db(ctx *ServerContext, next func() error) error {
 					}
 				}
 			} else {
-				if err := encryptFields(ctx.Ctx, s.keyProvider, model, dbData); err != nil {
+				if err := encryptFields(ctx.Ctx, s.keyProvider, model, dbData, ctx.Operation == OpCreate); err != nil {
 					ctx.Abort(http.StatusInternalServerError, "ENCRYPTION_ERROR", err.Error())
 					return nil
 				}

@@ -47,7 +47,7 @@ func decryptTypedResult[T any](ctx *ServerContext, meta *ModelMeta, v any) (*T, 
 // immutable columns are excluded (audit MS-5).
 func encryptedWriteRecord[T any](ctx *ServerContext, meta *ModelMeta, record *T) (any, error) {
 	data := recordToMap(meta, record)
-	if err := encryptForWrite(ctx.Ctx, ctx.keyProvider, meta, data); err != nil {
+	if err := encryptForWrite(ctx.Ctx, ctx.keyProvider, meta, data, false); err != nil {
 		return nil, err
 	}
 	return mapToRecord(meta, data)

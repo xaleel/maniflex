@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+
+	"github.com/google/uuid"
 )
 
 // KeyProvider manages encryption keys for mfx:"encrypted" struct fields.
@@ -85,15 +87,30 @@ func encryptedFieldText(val any) (string, bool) {
 
 // encryptFields encrypts all mfx:"encrypted" fields in the DB-keyed data map.
 // For encrypted+unique fields it also writes a keyed HMAC into {field}_hmac.
+// create says data is a whole new row rather than a patch, so that a nullable field
+// it leaves out is a null.
 // Returns an error if any field cannot be encrypted (caller should abort 500).
-func encryptFields(ctx context.Context, kp KeyProvider, model *ModelMeta, data map[string]any) error {
+func encryptFields(ctx context.Context, kp KeyProvider, model *ModelMeta, data map[string]any, create bool) error {
 	for _, f := range model.EncryptedFields() {
 		dbName := f.Tags.DBName
 		val, ok := data[dbName]
-		if !ok || val == nil {
+		if !ok && !(create && f.Tags.Unique && f.Type.Kind() == reflect.Pointer) {
 			continue
 		}
-		plaintext := fmt.Sprint(val)
+		plaintext, notNull := encryptedFieldText(val)
+		if !notNull {
+			if ok {
+				data[dbName] = nil
+			}
+			// The digest of the value it had would keep that value from every other
+			// record (audit FILE-3). The digest column is NOT NULL and unique, so each
+			// null gets a text of its own, which no base64 digest can equal: left at
+			// the column's default, a second record without a value was a conflict.
+			if f.Tags.Unique {
+				data[dbName+"_hmac"] = "null:" + uuid.NewString()
+			}
+			continue
+		}
 		if plaintext == "" {
 			// The column is being set to "", so its HMAC companion must be
 			// cleared with it. Skipping the whole field left the digest of the
@@ -140,17 +157,9 @@ func decryptFields(ctx context.Context, kp KeyProvider, model *ModelMeta, data m
 		dbName := f.Tags.DBName
 		delete(data, dbName+"_hmac") // never expose HMAC columns via API
 
-		val, ok := data[dbName]
-		if !ok || val == nil {
-			continue
-		}
-		stored, ok := val.(string)
-		if !ok || stored == "" {
-			continue
-		}
-
 		// Legacy value (not yet encrypted): leave as-is.
-		if !strings.HasPrefix(stored, encStoragePrefix) {
+		stored, ok := encryptedFieldText(data[dbName])
+		if !ok || !strings.HasPrefix(stored, encStoragePrefix) {
 			continue
 		}
 
@@ -164,7 +173,15 @@ func decryptFields(ctx context.Context, kp KeyProvider, model *ModelMeta, data m
 		if err != nil {
 			return fmt.Errorf("decrypt field %q: %w", dbName, err)
 		}
-		data[dbName] = string(plaintext)
+		// A pointer stays one: a typed record would keep a plain string beside its
+		// nullable field, and write that back over a later change to the field.
+		if v := reflect.ValueOf(data[dbName]); v.Kind() == reflect.Pointer && v.Type().Elem().Kind() == reflect.String {
+			p := reflect.New(v.Type().Elem())
+			p.Elem().SetString(string(plaintext))
+			data[dbName] = p.Interface()
+		} else {
+			data[dbName] = string(plaintext)
+		}
 	}
 	return nil
 }
@@ -174,14 +191,14 @@ func decryptFields(ctx context.Context, kp KeyProvider, model *ModelMeta, data m
 // (typed maniflex.Create/Update and ctx.GetModel), mirroring what the HTTP DB
 // step does. Returns an error if encrypted fields are present but no KeyProvider
 // is configured. No-op for models without encrypted fields.
-func encryptForWrite(ctx context.Context, kp KeyProvider, model *ModelMeta, data map[string]any) error {
+func encryptForWrite(ctx context.Context, kp KeyProvider, model *ModelMeta, data map[string]any, create bool) error {
 	if !model.HasEncryptedFields() {
 		return nil
 	}
 	if kp == nil {
 		return fmt.Errorf("maniflex: model %q has mfx:\"encrypted\" fields but no KeyProvider is configured", model.Name)
 	}
-	return encryptFields(ctx, kp, model, data)
+	return encryptFields(ctx, kp, model, data, create)
 }
 
 // decryptForRead decrypts a read map's mfx:"encrypted" fields in place. With no

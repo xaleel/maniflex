@@ -197,6 +197,7 @@ func (fh *fileHandlers) Serve(ctx *ServerContext) http.HandlerFunc {
 			return
 		}
 
+		defaultCacheControl(w, "private")
 		if ferr := serveStoredFile(r.Context(), w, r, fh.config.Storage, key); ferr != nil {
 			ctx.logServerError(ferr.Status, ferr.Code, ferr.Message)
 			writeJSONError(w, ferr.Status, ferr.Code, ferr.Message)
@@ -227,6 +228,15 @@ func inlineSafeContentType(ct string) bool {
 		ct = ct[:i]
 	}
 	return inlineSafeContentTypes[strings.ToLower(strings.TrimSpace(ct))]
+}
+
+// defaultCacheControl sets Cache-Control unless a middleware already has. Without one,
+// a shared cache may store a 200 and serve it to callers who were never authorised
+// (audit FILE-7).
+func defaultCacheControl(w http.ResponseWriter, value string) {
+	if w.Header().Get("Cache-Control") == "" {
+		w.Header().Set("Cache-Control", value)
+	}
 }
 
 // setFileHeaders writes the content and security headers a stored file is

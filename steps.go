@@ -2930,6 +2930,7 @@ func (s *defaultSteps) streamAttachment(ctx *ServerContext) {
 		return
 	}
 
+	defaultCacheControl(ctx.Writer, "private, no-store")
 	if ferr := serveStoredFile(ctx.Ctx, ctx.Writer, ctx.Request, s.storage, key); ferr != nil {
 		ctx.Abort(ferr.Status, ferr.Code, ferr.Message)
 		return

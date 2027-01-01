@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Security (behaviour change):** file downloads send `Cache-Control`, so a shared cache does not serve them to others: `private, no-store` from attachment routes and `private` from `/files/{key}`. **Migrate:** if a CDN should cache `/files`, set your own `Cache-Control` in `FilesConfig.BeforeMiddlewares`.
 - **Security (behaviour change):** `file_acl:signed` and `public` links to S3 download the file instead of opening it, so an uploaded HTML or SVG cannot run there. `<img>` and `<video>` are unaffected. **Migrate:** to open files in the browser, list only safe types in the field's `accept`, such as `image/png|image/jpeg|application/pdf`.
 - **Security (behaviour change):** a presigned upload URL lasts at most 1 hour unless the new `FilesConfig.PresignUploadTTL` says otherwise. It lasted as long as `SignedURLTTL`, and its holder can overwrite the file until it expires. **Migrate:** set `PresignUploadTTL` if uploads need longer.
 - **Security:** `storage/s3` presigned uploads are bound to the declared content type; any type was accepted, and the object was stored without one. `fields` in the `upload-url` response now has a `Content-Type` entry. **Check:** the client must send every entry of `fields`, as documented.

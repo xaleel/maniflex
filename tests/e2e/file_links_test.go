@@ -95,3 +95,45 @@ func TestFileLinks_OnlySafeTypesOpenInTheBrowser(t *testing.T) {
 	}
 	check("safes", data["safes"].([]any)[0], "", "1h0m0s")
 }
+
+func TestFileLinks_DownloadsStayOutOfSharedCaches(t *testing.T) {
+	t.Parallel()
+	setCache := func(ctx *maniflex.ServerContext, next func() error) error {
+		if v := ctx.Request.Header.Get("X-Cache"); v != "" {
+			ctx.Writer.Header().Set("Cache-Control", v)
+		}
+		return next()
+	}
+	srv := testutil.NewServer(t, testutil.Options{
+		Models: []any{LinkDoc{}}, FileStorage: testutil.NewMemoryStorage(),
+		FileMiddleware: []maniflex.MiddlewareFunc{setCache},
+		Middleware:     func(s *maniflex.Server) { s.Pipeline.Auth.Register(setCache) },
+	})
+	up := testutil.FileUpload{Filename: "a.png", ContentType: "image/png", Body: []byte("0123456789")}
+	key := testutil.Field(t, srv.POSTMultipart("/files", nil, map[string]testutil.FileUpload{"file": up}).Data(), "key")
+	id := srv.MustID(srv.POST("/link_docs", map[string]any{"private": key}))
+	for path, want := range map[string]string{
+		"/files/" + url.PathEscape(key): "private", "/link_docs/" + id + "/private": "private, no-store",
+	} {
+		for _, rng := range []string{"", "bytes=0-3"} {
+			for _, own := range []string{"", "public, max-age=60"} {
+				h := map[string]string{"X-Cache": own}
+				status := http.StatusOK
+				if rng != "" {
+					h["Range"], status = rng, http.StatusPartialContent
+				}
+				resp := srv.GETRawWithHeaders(path, h)
+				if resp.Status != status {
+					t.Fatalf("%s %q: status %d, want %d", path, rng, resp.Status, status)
+				}
+				expect := want
+				if own != "" {
+					expect = own
+				}
+				if got := resp.Header.Get("Cache-Control"); got != expect {
+					t.Errorf("%s, range %q, middleware set %q: Cache-Control %q, want %q", path, rng, own, got, expect)
+				}
+			}
+		}
+	}
+}

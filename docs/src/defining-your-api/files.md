@@ -748,6 +748,15 @@ only — `ForOperation(OpReadAttachment)` means attachment requests alone.
 > Before v0.2.5 an `OpRead`-scoped middleware did not run for attachments, so
 > tenancy written that way left the attachment route unscoped.
 
+## Caching
+
+Downloads are kept out of shared caches, which would serve them to callers you never
+authorised: `GET /files/{key...}` sends `Cache-Control: private`, and the per-model
+attachment route `private, no-store`. To choose your own, set `Cache-Control` on
+`ctx.Writer` in a middleware that runs before the file is sent: one of
+`BeforeMiddlewares`, or any pipeline step before Response. Do that if a CDN should
+cache public files from `LocalStorage`.
+
 ## Resumable downloads (HTTP `Range`)
 
 Both download routes — `GET /files/{key...}` and the per-model attachment

@@ -196,7 +196,7 @@ maniflex.New(maniflex.Config{
 the AWS 7-day maximum.
 
 > **`LocalStorage` cannot sign.** `URL` returns the server-relative
-> `/files/<key>` for both signed and public modes, ignoring the TTL entirely — so
+> `<PathPrefix>/files/<key>` for both signed and public modes, ignoring the TTL entirely — so
 > `file_acl:signed` against it yields a **permanent** path where a time-limited
 > one was asked for, and how exposed that path is depends on whatever guards
 > `GET /files/*`. That is a weaker guarantee than the tag requests, so the
@@ -916,7 +916,7 @@ S3's `response-*` query parameters, and `VersionID` selects one version of an
 object in a versioned bucket.
 
 They are best-effort: a backend honours what it can and ignores the rest.
-`LocalStorage` ignores all of them and returns `/files/<key>` as before. That is
+`LocalStorage` ignores all of them and returns `/api/files/<key>` as before. That is
 deliberate rather than unfinished — it serves from your application's own
 origin, where the parameters would be unsigned, so honouring a caller-chosen
 `ResponseContentType` over stored bytes would be a stored-XSS vector. S3's are

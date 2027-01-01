@@ -511,3 +511,21 @@ func TestLocalStorageDeleteCannotStripMetadataFromALiveFile(t *testing.T) {
 		t.Errorf("file lost its metadata: ContentType=%q Filename=%q", got.ContentType, got.Filename)
 	}
 }
+
+func TestURLPrefixAndEscaping(t *testing.T) {
+	s := tempStorage(t)
+	for _, c := range []struct{ prefix, key, want string }{
+		{"/api", "uploads/a.txt", "/api/files/uploads/a.txt"},
+		{"/", "a", "/files/a"},
+		{"", "a", "/files/a"},
+		{"/v1/", "a b?c#d%e", "/v1/files/a%20b%3Fc%23d%25e"},
+		// The path the key opens, not one a browser would resolve to another route.
+		{"/api", "../../admin", "/api/files/admin"},
+		{"/api", "a//./b", "/api/files/a/b"},
+	} {
+		s.SetURLPrefix(c.prefix)
+		if got, err := s.URL(context.Background(), c.key, maniflex.PresignURLOptions{}); err != nil || got != c.want {
+			t.Errorf("prefix %q, key %q: %q, error %v; want %q", c.prefix, c.key, got, err, c.want)
+		}
+	}
+}

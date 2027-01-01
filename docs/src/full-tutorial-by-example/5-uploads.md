@@ -102,7 +102,7 @@ For large files or out-of-band uploads, hit the standalone
 [`/files`](../defining-your-api/files.md#standalone-file-endpoints) endpoint first:
 
 ```bash
-KEY=$(curl -s -X POST localhost:8080/files \
+KEY=$(curl -s -X POST localhost:8080/api/files \
   -H "Authorization: Bearer $TOKEN" \
   -F 'file=@./covers/dispossessed.jpg;type=image/jpeg' \
   | jq -r .data.key)
@@ -119,10 +119,10 @@ new upload) and stores it as-is.
 
 ## Downloading a cover
 
-Storage keys are served at `/files/{key...}`:
+Storage keys are served at `/api/files/{key...}`:
 
 ```bash
-curl 'localhost:8080/files/uploads/3f2b.../dispossessed.jpg' --output cover.jpg
+curl 'localhost:8080/api/files/uploads/3f2b.../dispossessed.jpg' --output cover.jpg
 ```
 
 The handler sets `Content-Type`, `Content-Disposition: inline`, and

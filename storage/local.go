@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 
@@ -33,6 +36,8 @@ type LocalStorage struct {
 	// mu keeps a file and its metadata, which are replaced one after the other, from
 	// being read or removed in between. It is not held while content is copied.
 	mu sync.RWMutex
+
+	urlPrefix atomic.Value // string, see SetURLPrefix
 }
 
 // NewLocalStorage creates a LocalStorage rooted at basePath.
@@ -103,8 +108,8 @@ func (s *LocalStorage) Store(ctx context.Context, key string, r io.Reader, meta 
 	defer s.mu.Unlock()
 	// A rename would replace a symlink that leads outside the root. Refuse it, as
 	// every other operation does.
-	for _, path := range []string{name, name + metaSuffix} {
-		fi, err := s.root.Stat(path)
+	for _, p := range []string{name, name + metaSuffix} {
+		fi, err := s.root.Stat(p)
 		if err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("storage: store %q: %w", key, err)
 		}
@@ -226,7 +231,7 @@ func (s *LocalStorage) Exists(_ context.Context, key string) (bool, error) {
 }
 
 // URL implements maniflex.FileStorage. LocalStorage does not support pre-signed
-// URLs — it returns a server-relative /files/<key> path for both signed and
+// URLs — it returns a server-relative <PathPrefix>/files/<key> path for both signed and
 // public modes, and ignores every field of opts. The caller is responsible for
 // serving that path (the framework mounts GET /files/* when FileStorage is
 // configured). For time-limited access, integrate an HMAC-signed token at the
@@ -242,7 +247,20 @@ func (s *LocalStorage) URL(_ context.Context, key string, _ maniflex.PresignURLO
 	if key == "" {
 		return "", fmt.Errorf("storage: key must not be empty")
 	}
-	return "/files/" + key, nil
+	// Clean as relativeKey does, or a browser would resolve ".." to another route.
+	segments := strings.Split(path.Clean("/"+key), "/")
+	for i, segment := range segments {
+		segments[i] = url.PathEscape(segment)
+	}
+	prefix, _ := s.urlPrefix.Load().(string)
+	return prefix + "/files" + strings.Join(segments, "/"), nil
+}
+
+// SetURLPrefix sets the path that URL puts before /files. maniflex calls it with
+// Config.PathPrefix, where the route is mounted. A LocalStorage shared by servers
+// with different prefixes links to the one created last.
+func (s *LocalStorage) SetURLPrefix(prefix string) {
+	s.urlPrefix.Store(strings.TrimRight(prefix, "/"))
 }
 
 // Stat implements maniflex.FileStorage. It reads the metadata sidecar without

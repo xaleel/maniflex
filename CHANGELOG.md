@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Bugfix (behaviour change):** `LocalStorage` links for `file_acl:public` and `signed` fields include `Config.PathPrefix`, such as `/api/files/…`, and escape the key. They were `/files/…`, which answered 404. **Migrate:** remove any prefix your client adds itself.
 - **Bugfix:** `LocalStorage` replaces a file only once the new one is complete. A failed upload to a key that existed deleted the old file, and a download during one got part of it.
 - **Bugfix (behaviour change):** sorting by an `encrypted` field, or using one in `/aggregate`, returns 400 as filtering does, and the OpenAPI document no longer offers it. The order was random, and `group_by` returned ciphertext.
 - **Security:** `VaultKeyProvider` refuses a key name Vault would not accept, such as `../keys/other/config`. The name is read from the stored value, so someone who could write to the database could aim the provider's Vault token at other endpoints.

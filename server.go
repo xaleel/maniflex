@@ -141,6 +141,7 @@ func New(cfg Config) *Server {
 	reg := newRegistry()
 	steps := newDefaultSteps(cfg.DB, reg)
 	steps.storage = cfg.FilesConfig.Storage
+	setStorageURLPrefix(cfg.FilesConfig.Storage, cfg.PathPrefix)
 	steps.keyProvider = cfg.KeyProvider
 	steps.keyScope = cfg.FilesConfig.KeyScope
 	steps.signedURLTTL = cfg.FilesConfig.SignedURLTTL
@@ -1234,6 +1235,15 @@ func (c *Server) SetStorage(fs FileStorage) {
 	}
 	c.cfg.FilesConfig.Storage = fs
 	c.steps.storage = fs
+	setStorageURLPrefix(fs, c.cfg.PathPrefix)
+}
+
+// setStorageURLPrefix tells a backend whose links lead back to this server, as
+// storage.LocalStorage's do, where its /files route is.
+func setStorageURLPrefix(fs FileStorage, prefix string) {
+	if s, ok := fs.(interface{ SetURLPrefix(string) }); ok {
+		s.SetURLPrefix(prefix)
+	}
 }
 
 // SetKeyProvider injects or replaces the KeyProvider after construction.

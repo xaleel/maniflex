@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -639,4 +640,50 @@ func TestEncryption_NullableFieldRoundTrips(t *testing.T) {
 		t.Errorf("rotated %d rows, error %v; want the one that holds a value", report, err)
 	}
 	expect("after rotation", id, "222")
+}
+
+type EncSorted struct {
+	maniflex.BaseModel
+	Name string `json:"name" db:"name" mfx:"filterable,sortable"`
+	SSN  string `json:"ssn"  db:"ssn_col" mfx:"encrypted,filterable,sortable"`
+}
+
+type EncVisit struct {
+	maniflex.BaseModel
+	EncSortedID string `json:"enc_sorted_id" db:"enc_sorted_id" mfx:"relation"`
+}
+
+// Audit FILE-11: filtering by an encrypted field is refused, but sorting by one gave
+// a random order, and grouping by one returned the ciphertext.
+func TestEncryption_NoSortingOrAggregating(t *testing.T) {
+	t.Setenv("TESTENC_KEY_DEFAULT", testEncKey)
+	srv := testutil.NewServer(t, testutil.Options{
+		Models:      []any{EncSorted{}, maniflex.ModelConfig{AggregateEnabled: true}, EncVisit{}},
+		KeyProvider: &encryption.EnvKeyProvider{Prefix: "TESTENC_KEY"},
+	})
+	id := srv.MustID(srv.POST("/enc_sorteds", map[string]any{"name": "a", "ssn": "1"}))
+	srv.POST("/enc_visits", map[string]any{"enc_sorted_id": id}).AssertStatus(http.StatusCreated)
+	agg := func(spec string) string { return "/enc_sorteds/aggregate?aggregate=" + url.QueryEscape(spec) }
+
+	for path, code := range map[string]string{
+		"/enc_sorteds?sort=ssn":                                        "ENCRYPTED_FIELD_NOT_SORTABLE",
+		"/enc_sorteds?sort=ssn_col:desc":                               "ENCRYPTED_FIELD_NOT_SORTABLE",
+		"/enc_sorteds?sort=name,ssn":                                   "ENCRYPTED_FIELD_NOT_SORTABLE",
+		"/enc_visits?sort=enc_sorted.ssn:asc":                          "ENCRYPTED_FIELD_NOT_SORTABLE",
+		agg(`{"select":[{"op":"count","as":"n"}],"group_by":["ssn"]}`): "ENCRYPTED_FIELD_NOT_AGGREGATABLE",
+		agg(`{"select":[{"op":"min","field":"ssn","as":"n"}]}`):        "ENCRYPTED_FIELD_NOT_AGGREGATABLE",
+		agg(`{"select":[{"op":"count","as":"n"}],"where":[{"field":"ssn","operator":"eq","value":"1"}]}`): "ENCRYPTED_FIELD_NOT_AGGREGATABLE",
+	} {
+		resp := srv.GET(path)
+		resp.AssertStatus(http.StatusBadRequest)
+		if !strings.Contains(string(resp.Body), code) {
+			t.Errorf("%s: %s, want %s", path, resp.Body, code)
+		}
+	}
+	for _, path := range []string{
+		"/enc_sorteds?sort=name", "/enc_visits?sort=enc_sorted.name",
+		agg(`{"select":[{"op":"count","as":"n"}],"group_by":["name"]}`),
+	} {
+		srv.GET(path).AssertStatus(http.StatusOK)
+	}
 }

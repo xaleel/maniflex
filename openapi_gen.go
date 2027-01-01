@@ -988,7 +988,7 @@ func includeParameter(m *ModelMeta) OASParameter {
 func filterableFields(m *ModelMeta, pred func(FieldMeta) bool) []string {
 	var out []string
 	for _, f := range m.Fields {
-		if pred(f) && !f.Tags.Hidden {
+		if pred(f) && !f.Tags.Hidden && !f.Tags.Encrypted { // a query by an encrypted field is refused
 			out = append(out, f.Tags.JSONName)
 		}
 	}

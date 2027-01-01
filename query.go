@@ -288,6 +288,9 @@ func parseQueryParams(r *http.Request, model *ModelMeta, reg RegistryAccessor, l
 			if f == nil {
 				return nil, fmt.Errorf("sort field %q not found on model %s", name, model.Name)
 			}
+			if f.Tags.Encrypted {
+				return nil, errEncryptedSort(name)
+			}
 			if !f.Tags.Sortable {
 				return nil, fmt.Errorf("field %q is not sortable (%s)",
 					name, howToAllow(f.Tags.DBName, "sortable"))

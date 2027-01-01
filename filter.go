@@ -585,6 +585,12 @@ func resolveNestedFilter(expr *FilterExpr, fieldPath string, model *ModelMeta, r
 	return expr, nil
 }
 
+// errEncryptedSort refuses to order by a field whose column holds ciphertext: the
+// order would be random (audit FILE-11).
+func errEncryptedSort(name string) error {
+	return fmt.Errorf("sorting by encrypted field %q is not supported (ENCRYPTED_FIELD_NOT_SORTABLE)", name)
+}
+
 // resolveNestedSort resolves a "relation.field" sort name into a nested SortExpr.
 // Only BelongsTo relations are supported (the same constraint as nested filters);
 // the related field must be marked sortable. The query builder adds a LEFT JOIN
@@ -613,6 +619,9 @@ func resolveNestedSort(fieldPath string, dir SortDir, model *ModelMeta, reg Regi
 	}
 	if nf == nil {
 		return SortExpr{}, fmt.Errorf("field %q not found on related model %s", nestedField, relMeta.Name)
+	}
+	if nf.Tags.Encrypted {
+		return SortExpr{}, errEncryptedSort(fieldPath)
 	}
 	if !nf.Tags.Sortable {
 		return SortExpr{}, fmt.Errorf("field %q on related model %s is not sortable (%s)",

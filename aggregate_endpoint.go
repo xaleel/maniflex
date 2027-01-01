@@ -308,6 +308,11 @@ func resolveAggregateColumn(name string, model *ModelMeta, allowed map[string]bo
 	if !ok {
 		return "", fmt.Errorf("field %q not found on model %s", name, model.Name)
 	}
+	// Every row's ciphertext is different, so a group, a minimum or a comparison
+	// means nothing, and a group key would hand the ciphertext out (audit FILE-11).
+	if f := model.FieldByDBName(dbName); f != nil && f.Tags.Encrypted {
+		return "", fmt.Errorf("aggregating encrypted field %q is not supported (ENCRYPTED_FIELD_NOT_AGGREGATABLE)", name)
+	}
 	if !allowed[dbName] {
 		return "", fmt.Errorf("field %q on model %s is not filterable or sortable (add mfx:\"filterable\" or mfx:\"sortable\")", name, model.Name)
 	}

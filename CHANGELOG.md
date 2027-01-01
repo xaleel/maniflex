@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Security:** `storage/s3` presigned uploads are bound to the declared content type; any type was accepted, and the object was stored without one. `fields` in the `upload-url` response now has a `Content-Type` entry. **Check:** the client must send every entry of `fields`, as documented.
 - **Bugfix:** an export that fails partway drops the connection, so the client sees a failed download. It used to end normally, and the short file looked complete.
 - **Security (behaviour change):** CSV exports prefix `'` to a cell a spreadsheet would run as a formula (starting with `=`, `+`, `-`, `@`, a tab or a line break, and not a plain number). **Migrate:** set `ModelConfig.ExportRawCSV` if a program reads the file and needs the exact values.
 - **Security (behaviour change):** `DELETE /files/{key}` answers 404 for a key minted for another tenant or user; it deleted their file. **Migrate:** an admin who deletes other users' files there needs a route that calls `Storage.Delete`. The new `FilesConfig.ScopedReads` does the same for `GET`.

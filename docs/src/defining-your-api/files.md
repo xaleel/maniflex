@@ -507,7 +507,7 @@ The flow is two phases, and the second one is just an ordinary write:
    → 200 {
        "url":        "https://bucket.s3.amazonaws.com/",
        "method":     "POST",
-       "fields":     { "key": "...", "policy": "...", "x-amz-signature": "..." },
+       "fields":     { "key": "...", "Content-Type": "video/mp4", "policy": "...", "x-amz-signature": "..." },
        "key":        "uploads/<uuid>/clip.mp4",
        "max_size":   62914560,
        "expires_at": "2026-07-17T13:05:00Z"
@@ -528,8 +528,8 @@ object and nothing is corrupt (the object itself is an orphan; see `auto_delete`
 **The field's rules bind at both ends.** At ① the declared `content_type` and
 `size` are checked against `accept` and `max_size`, so a URL is never minted for a
 file the field would refuse. The limits are then **pinned into the signature** —
-S3's POST policy carries a `content-length-range`, so S3 itself rejects an
-oversize body — and at ③ the stored object's real size and type are checked again.
+S3's POST policy carries a `content-length-range` and the declared `Content-Type`, so
+S3 itself rejects an oversize body or another type — and at ③ the stored object's real size and type are checked again.
 That last check is the one that matters: a signature can only bound what the
 backend enforces, and the record is what makes an object real.
 

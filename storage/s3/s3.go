@@ -163,9 +163,6 @@ func New(ctx context.Context, cfg Config) (*S3Storage, error) {
 			Bucket: awsv2.String(cfg.Bucket),
 			Key:    awsv2.String(fullKey),
 		}
-		if up.ContentType != "" {
-			in.ContentType = awsv2.String(up.ContentType)
-		}
 		req, err := presignClient.PresignPostObject(ctx, in, func(o *awss3.PresignPostOptions) {
 			if up.TTL > 0 {
 				o.Expires = up.TTL
@@ -177,9 +174,18 @@ func New(ctx context.Context, cfg Config) (*S3Storage, error) {
 			if up.MaxSize > 0 {
 				o.Conditions = append(o.Conditions, []any{"content-length-range", 0, up.MaxSize})
 			}
+			// Likewise the type. The SDK does not put PutObjectInput.ContentType in
+			// the policy, so a client could send any type (audit FILE-5).
+			if up.ContentType != "" {
+				o.Conditions = append(o.Conditions, []any{"eq", "$Content-Type", up.ContentType})
+			}
 		})
 		if err != nil {
 			return nil, fmt.Errorf("s3: presign upload %q: %w", fullKey, err)
+		}
+		if up.ContentType != "" {
+			// The policy requires the field, so the client has to be told to send it.
+			req.Values["Content-Type"] = up.ContentType
 		}
 		return req, nil
 	}

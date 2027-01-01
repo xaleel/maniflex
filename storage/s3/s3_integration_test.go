@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"testing"
@@ -211,5 +212,54 @@ func TestS3Integration_URLResponseOverrides(t *testing.T) {
 	got, _ := io.ReadAll(resp.Body)
 	if !bytes.Equal(got, content) {
 		t.Errorf("body = %q, want %q", got, content)
+	}
+}
+
+// The store itself refuses an upload of a type, or a size, other than declared.
+func TestS3Integration_PresignUploadEnforcesThePolicy(t *testing.T) {
+	store := newIntegrationStore(t)
+	ctx := context.Background()
+	const key = "presigned-upload"
+	t.Cleanup(func() { _ = store.Delete(ctx, key) })
+	up, err := store.PresignUpload(ctx, key, maniflex.PresignUploadOptions{
+		TTL: time.Minute, MaxSize: 10, ContentType: "video/mp4",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(contentType, body string) int {
+		t.Helper()
+		var form bytes.Buffer
+		w := multipart.NewWriter(&form)
+		for name, value := range up.Fields {
+			if name == "Content-Type" {
+				value = contentType
+			}
+			if value != "" {
+				_ = w.WriteField(name, value)
+			}
+		}
+		part, _ := w.CreateFormFile("file", "f")
+		_, _ = part.Write([]byte(body))
+		_ = w.Close()
+		resp, err := http.Post(up.URL, w.FormDataContentType(), &form)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	for name, status := range map[string]int{
+		"another type": post("text/html", "x"), "no type": post("", "x"), "too large": post("video/mp4", "01234567890"),
+	} {
+		if status/100 == 2 {
+			t.Errorf("%s: status %d, want a refusal", name, status)
+		}
+	}
+	if status := post("video/mp4", "0123456789"); status/100 != 2 {
+		t.Fatalf("as declared: status %d", status)
+	}
+	if meta, err := store.Stat(ctx, key); err != nil || meta.ContentType != "video/mp4" || meta.Size != 10 {
+		t.Errorf("stored %+v, error %v; want 10 bytes of video/mp4", meta, err)
 	}
 }

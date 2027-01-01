@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"strings"
 )
 
@@ -62,6 +63,24 @@ func blindIndexKeyID(kp KeyProvider, encryptionKeyID string) (keyID string, stab
 	// dedicated index key. Rotation refuses this fallback because its digest
 	// changes with the encryption key.
 	return encryptionKeyID, false
+}
+
+// encryptedFieldText returns the text of an encrypted field's value, in the clear or
+// stored, and false for a null. A nullable field's value is a pointer when it comes
+// from a record and a plain value when it comes from a JSON body. Formatting the
+// pointer encrypted its address and lost the value.
+func encryptedFieldText(val any) (string, bool) {
+	if s, ok := val.(string); ok {
+		return s, true
+	}
+	v := reflect.ValueOf(val)
+	for v.Kind() == reflect.Pointer && !v.IsNil() {
+		v = v.Elem()
+	}
+	if !v.IsValid() || v.Kind() == reflect.Pointer {
+		return "", false
+	}
+	return fmt.Sprint(v.Interface()), true
 }
 
 // encryptFields encrypts all mfx:"encrypted" fields in the DB-keyed data map.
@@ -416,95 +435,22 @@ func scanEncryptionRotation(
 			}
 			row := recordToMap(meta, rec)
 			id := fmt.Sprint(row["id"])
-			update := map[string]any{}
-			rowFailures := make([]EncryptionRotationFailure, 0)
-
-			for _, f := range meta.EncryptedFields() {
-				stored, ok := row[f.Tags.DBName].(string)
-				if !ok || !strings.HasPrefix(stored, encStoragePrefix) {
-					continue
+			rotated := false
+			var failures []EncryptionRotationFailure
+			for row != nil { // again if the row changed in between
+				var update map[string]any
+				update, failures = rotatedFields(ctx, kp, meta, row, id, oldKeyID, report.NewKeyID, indexKeyID, mutate)
+				if len(failures) > 0 || len(update) == 0 {
+					break
 				}
-				envelope, decErr := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, encStoragePrefix))
-				if decErr != nil {
-					rowFailures = append(rowFailures, EncryptionRotationFailure{
-						RowID: id, Field: f.Tags.DBName, Stage: "decode-envelope", Err: decErr,
-					})
-					continue
+				var err error
+				if rotated, row, err = writeRotated(ctx, adapter, meta, id, row, update); err != nil {
+					return fmt.Errorf("maniflex.RotateEncryptionKey: update row %v: %w", id, err)
 				}
-				keyID, kidErr := kp.KeyIDOf(envelope)
-				if kidErr != nil {
-					rowFailures = append(rowFailures, EncryptionRotationFailure{
-						RowID: id, Field: f.Tags.DBName, Stage: "read-key-id", Err: kidErr,
-					})
-					continue
-				}
-				targetOldKey := keyID == oldKeyID
-				// Unique fields are decrypted regardless of their envelope key
-				// so preflight also catches an unsafe legacy digest on a row
-				// already rotated by an earlier attempt.
-				if !targetOldKey && !f.Tags.Unique {
-					continue
-				}
-
-				plaintext, decErr := kp.Decrypt(ctx, envelope)
-				if decErr != nil {
-					rowFailures = append(rowFailures, EncryptionRotationFailure{
-						RowID: id, Field: f.Tags.DBName, Stage: "decrypt", Err: decErr,
-					})
-					continue
-				}
-
-				if f.Tags.Unique {
-					mac, macErr := kp.HMAC(ctx, indexKeyID, plaintext)
-					if macErr != nil {
-						rowFailures = append(rowFailures, EncryptionRotationFailure{
-							RowID: id, Field: f.Tags.DBName, Stage: "blind-index", Err: macErr,
-						})
-						continue
-					}
-					want := base64.StdEncoding.EncodeToString(mac)
-					var got string
-					switch storedMAC := row[f.Tags.DBName+"_hmac"].(type) {
-					case string:
-						got = storedMAC
-					case []byte:
-						got = string(storedMAC)
-					}
-					if got != want {
-						rowFailures = append(rowFailures, EncryptionRotationFailure{
-							RowID: id,
-							Field: f.Tags.DBName,
-							Stage: "blind-index",
-							Err:   fmt.Errorf("stored digest does not match stable blind-index key"),
-						})
-						continue
-					}
-				}
-
-				if !targetOldKey || !mutate {
-					continue
-				}
-				newEnv, encErr := kp.Encrypt(ctx, report.NewKeyID, plaintext)
-				if encErr != nil {
-					rowFailures = append(rowFailures, EncryptionRotationFailure{
-						RowID: id, Field: f.Tags.DBName, Stage: "encrypt", Err: encErr,
-					})
-					continue
-				}
-				update[f.Tags.DBName] = encStoragePrefix + base64.StdEncoding.EncodeToString(newEnv)
 			}
-
 			report.Scanned++
-			if len(rowFailures) > 0 {
-				report.Failures = append(report.Failures, rowFailures...)
-			} else if mutate && len(update) > 0 {
-				upRec, mapErr := mapToRecord(meta, update)
-				if mapErr != nil {
-					return fmt.Errorf("maniflex.RotateEncryptionKey: map update row %v: %w", id, mapErr)
-				}
-				if _, upErr := adapter.Update(ctx, meta, id, upRec, presentDBKeys(update)); upErr != nil {
-					return fmt.Errorf("maniflex.RotateEncryptionKey: update row %v: %w", id, upErr)
-				}
+			report.Failures = append(report.Failures, failures...)
+			if rotated {
 				report.Rotated++
 			}
 			lastID = id
@@ -516,6 +462,135 @@ func scanEncryptionRotation(
 		}
 	}
 	return nil
+}
+
+// rotatedFields returns the encrypted columns of row that are still under oldKeyID,
+// encrypted under newKeyID, or why they cannot be. It looks without re-encrypting
+// when mutate is false.
+func rotatedFields(
+	ctx context.Context,
+	kp KeyProvider,
+	meta *ModelMeta,
+	row map[string]any,
+	id, oldKeyID, newKeyID, indexKeyID string,
+	mutate bool,
+) (update map[string]any, rowFailures []EncryptionRotationFailure) {
+	update = map[string]any{}
+	for _, f := range meta.EncryptedFields() {
+		stored, ok := encryptedFieldText(row[f.Tags.DBName])
+		if !ok || !strings.HasPrefix(stored, encStoragePrefix) {
+			continue
+		}
+		envelope, decErr := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, encStoragePrefix))
+		if decErr != nil {
+			rowFailures = append(rowFailures, EncryptionRotationFailure{
+				RowID: id, Field: f.Tags.DBName, Stage: "decode-envelope", Err: decErr,
+			})
+			continue
+		}
+		keyID, kidErr := kp.KeyIDOf(envelope)
+		if kidErr != nil {
+			rowFailures = append(rowFailures, EncryptionRotationFailure{
+				RowID: id, Field: f.Tags.DBName, Stage: "read-key-id", Err: kidErr,
+			})
+			continue
+		}
+		targetOldKey := keyID == oldKeyID
+		// Unique fields are decrypted regardless of their envelope key
+		// so preflight also catches an unsafe legacy digest on a row
+		// already rotated by an earlier attempt.
+		if !targetOldKey && !f.Tags.Unique {
+			continue
+		}
+
+		plaintext, decErr := kp.Decrypt(ctx, envelope)
+		if decErr != nil {
+			rowFailures = append(rowFailures, EncryptionRotationFailure{
+				RowID: id, Field: f.Tags.DBName, Stage: "decrypt", Err: decErr,
+			})
+			continue
+		}
+
+		if f.Tags.Unique {
+			mac, macErr := kp.HMAC(ctx, indexKeyID, plaintext)
+			if macErr != nil {
+				rowFailures = append(rowFailures, EncryptionRotationFailure{
+					RowID: id, Field: f.Tags.DBName, Stage: "blind-index", Err: macErr,
+				})
+				continue
+			}
+			want := base64.StdEncoding.EncodeToString(mac)
+			var got string
+			switch storedMAC := row[f.Tags.DBName+"_hmac"].(type) {
+			case string:
+				got = storedMAC
+			case []byte:
+				got = string(storedMAC)
+			}
+			if got != want {
+				rowFailures = append(rowFailures, EncryptionRotationFailure{
+					RowID: id,
+					Field: f.Tags.DBName,
+					Stage: "blind-index",
+					Err:   fmt.Errorf("stored digest does not match stable blind-index key"),
+				})
+				continue
+			}
+		}
+
+		if !targetOldKey || !mutate {
+			continue
+		}
+		newEnv, encErr := kp.Encrypt(ctx, newKeyID, plaintext)
+		if encErr != nil {
+			rowFailures = append(rowFailures, EncryptionRotationFailure{
+				RowID: id, Field: f.Tags.DBName, Stage: "encrypt", Err: encErr,
+			})
+			continue
+		}
+		update[f.Tags.DBName] = encStoragePrefix + base64.StdEncoding.EncodeToString(newEnv)
+	}
+	return update, rowFailures
+}
+
+// writeRotated writes update, made from row, if row still holds the values update was
+// made from. If a client has changed one since, it writes nothing and returns the row
+// as it is now: writing would put the old value back over theirs (audit FILE-2). A
+// row deleted since comes back as nil.
+//
+// The row is locked between the comparison and the write. The values were encrypted
+// before, so that the lock is not held over calls to a remote KeyProvider.
+func writeRotated(
+	ctx context.Context, adapter DBAdapter, meta *ModelMeta, id string, row, update map[string]any,
+) (written bool, now map[string]any, err error) {
+	tx, err := adapter.BeginTx(ctx, nil)
+	if err != nil {
+		return false, nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after a successful Commit
+
+	rec, err := tx.FindByIDForUpdate(ctx, meta, id)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil, nil
+	}
+	if err != nil {
+		return false, nil, err
+	}
+	now = recordToMap(meta, rec)
+	for col := range update {
+		was, _ := encryptedFieldText(row[col])
+		if is, _ := encryptedFieldText(now[col]); is != was {
+			return false, now, nil
+		}
+	}
+	upRec, err := mapToRecord(meta, update)
+	if err != nil {
+		return false, nil, err
+	}
+	if _, err := tx.Update(ctx, meta, id, upRec, presentDBKeys(update)); err != nil {
+		return false, nil, err
+	}
+	return true, nil, tx.Commit()
 }
 
 // abortEncryptionNotConfigured aborts the request with a clear error when a

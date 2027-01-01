@@ -400,18 +400,22 @@ type cancelAfterUpdateAdapter struct {
 	once   sync.Once
 }
 
-func (a *cancelAfterUpdateAdapter) Update(
-	ctx context.Context,
-	model *maniflex.ModelMeta,
-	id string,
-	record any,
-	present map[string]struct{},
-) (any, error) {
-	updated, err := a.DBAdapter.Update(ctx, model, id, record, present)
+func (a *cancelAfterUpdateAdapter) BeginTx(ctx context.Context, opts *maniflex.TxOptions) (maniflex.Tx, error) {
+	tx, err := a.DBAdapter.BeginTx(ctx, opts)
+	return cancelAfterCommitTx{tx, a}, err
+}
+
+type cancelAfterCommitTx struct {
+	maniflex.Tx
+	a *cancelAfterUpdateAdapter
+}
+
+func (x cancelAfterCommitTx) Commit() error {
+	err := x.Tx.Commit()
 	if err == nil {
-		a.once.Do(a.cancel)
+		x.a.once.Do(x.a.cancel)
 	}
-	return updated, err
+	return err
 }
 
 func TestEncryption_RotationUsesModelAdapterAndResumesAfterInterruption(t *testing.T) {
@@ -481,20 +485,16 @@ type pausedUpdateAdapter struct {
 	once    sync.Once
 }
 
-func (a *pausedUpdateAdapter) Update(
-	ctx context.Context,
-	model *maniflex.ModelMeta,
-	id string,
-	record any,
-	present map[string]struct{},
-) (any, error) {
-	a.once.Do(func() { close(a.entered) })
-	select {
-	case <-a.release:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	return a.DBAdapter.Update(ctx, model, id, record, present)
+// BeginTx pauses the rotation, which begins the first transaction, before its write.
+func (a *pausedUpdateAdapter) BeginTx(ctx context.Context, opts *maniflex.TxOptions) (maniflex.Tx, error) {
+	a.once.Do(func() {
+		close(a.entered)
+		select {
+		case <-a.release:
+		case <-ctx.Done():
+		}
+	})
+	return a.DBAdapter.BeginTx(ctx, opts)
 }
 
 func TestEncryption_ConcurrentDuplicateCannotBypassRotation(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/xaleel/maniflex"
 	"github.com/xaleel/maniflex/db/postgres"
+	"github.com/xaleel/maniflex/db/sqlite"
 )
 
 // ── Postgres lane DSN plumbing ─────────────────────────────────────────────────
@@ -164,4 +165,18 @@ func requireUTF8(db maniflex.DBAdapter) error {
 		"database cannot store. Create one and point MANIFLEX_TEST_PG_DSN at it:\n"+
 		"  CREATE DATABASE maniflex_test WITH ENCODING 'UTF8' TEMPLATE template0 LC_COLLATE 'C' LC_CTYPE 'C';",
 		encoding)
+}
+
+// OpenLaneDB opens the database a test gets by default, for an Options.DBAdapter
+// that wraps it: an isolated schema in the Postgres lane, else in-memory SQLite.
+func OpenLaneDB(t testing.TB, reg maniflex.RegistryAccessor) (maniflex.DBAdapter, error) {
+	t.Helper()
+	if IsPostgres() {
+		return openPostgres(t, reg), nil
+	}
+	db, err := sqlite.Open(":memory:", reg)
+	if err == nil {
+		t.Cleanup(func() { db.Close() })
+	}
+	return db, err
 }

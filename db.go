@@ -243,6 +243,31 @@ type ScopeChecker interface {
 	ExistsInScope(ctx context.Context, model *ModelMeta, id string, filters []*FilterExpr) (bool, error)
 }
 
+// KeyRotationTx is an optional extension a DBAdapter's Tx may implement, so that
+// RotateEncryptionKey can reach soft-deleted rows. Every ordinary read and update
+// hides them, and a row left under the old key is unreadable once that key is gone.
+//
+// It is separate from Tx so that adding it does not break third-party adapters: on
+// one without it, rotation returns an error for a soft-deletable model and works as
+// before for any other. The bundled SQLite and Postgres adapters implement it.
+//
+// It is for key rotation only. No scope or soft-delete condition applies to what it
+// returns, so never use it to answer a request.
+type KeyRotationTx interface {
+	// ListForRotation returns up to limit records (*T) in ascending id order,
+	// starting strictly after afterID, or from the first when that is empty.
+	// Soft-deleted rows are included.
+	ListForRotation(ctx context.Context, model *ModelMeta, afterID string, limit int) ([]any, error)
+
+	// FindByIDForRotation is FindByIDForUpdate, soft-deleted rows included.
+	FindByIDForRotation(ctx context.Context, model *ModelMeta, id string) (any, error)
+
+	// UpdateForRotation writes values, keyed by DB column, to the row whether or
+	// not it is soft-deleted, and leaves the soft-delete marker as it is. It
+	// returns ErrNotFound when there is no such row.
+	UpdateForRotation(ctx context.Context, model *ModelMeta, id string, values map[string]any) error
+}
+
 // DBAdapter is the interface all database backends must implement.
 // Methods receive a *ModelMeta describing the target model and a *QueryParams
 // carrying pagination, filters, sorts, and relation includes.

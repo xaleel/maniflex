@@ -1729,7 +1729,7 @@ func (a *Adapter) softDelete(ctx context.Context, model *maniflex.ModelMeta, id 
 		setExpr = fmt.Sprintf("%s = %s", q(col), p.add(true))
 		whereNotDelExpr = fmt.Sprintf("NOT %s", q(col))
 	} else {
-		setExpr = fmt.Sprintf("%s = %s", q(col), p.add(time.Now().UTC()))
+		setExpr = fmt.Sprintf("%s = %s", q(col), p.add(normalise(time.Now().UTC())))
 		whereNotDelExpr = fmt.Sprintf("%s IS NULL", q(col))
 	}
 	query := fmt.Sprintf("UPDATE %s SET %s WHERE %s = %s AND %s",

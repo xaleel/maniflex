@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"strings"
 	"time"
@@ -178,10 +179,14 @@ func (t *txAdapter) findByIDMap(ctx context.Context, model *maniflex.ModelMeta, 
 // transaction level, taken at BEGIN — db/sqlite opens write connections with
 // _txlock=immediate).
 func (t *txAdapter) FindByIDForUpdate(ctx context.Context, model *maniflex.ModelMeta, id string) (any, error) {
+	return t.findForUpdate(ctx, model, id, softDeleteCond(model, model.TableName, t.driver))
+}
+
+func (t *txAdapter) findForUpdate(ctx context.Context, model *maniflex.ModelMeta, id, cond string) (any, error) {
 	p := t.newPH()
 
 	var conditions []string
-	if cond := softDeleteCond(model, model.TableName, t.driver); cond != "" {
+	if cond != "" {
 		conditions = append(conditions, cond)
 	}
 	conditions = append(conditions, fmt.Sprintf("%s.%s = %s", q(model.TableName), q("id"), p.add(id)))
@@ -562,7 +567,7 @@ func (t *txAdapter) softDelete(ctx context.Context, model *maniflex.ModelMeta, i
 		setExpr = fmt.Sprintf("%s = %s", q(col), p.add(true))
 		whereNotDelExpr = fmt.Sprintf("NOT %s", q(col))
 	} else {
-		setExpr = fmt.Sprintf("%s = %s", q(col), p.add(time.Now().UTC()))
+		setExpr = fmt.Sprintf("%s = %s", q(col), p.add(normaliseTx(time.Now().UTC())))
 		whereNotDelExpr = fmt.Sprintf("%s IS NULL", q(col))
 	}
 	query := fmt.Sprintf("UPDATE %s SET %s WHERE %s = %s AND %s",
@@ -622,6 +627,52 @@ func (t *txAdapter) ExistsInScope(ctx context.Context, model *maniflex.ModelMeta
 	return true, nil
 }
 
+// ── Key rotation ──────────────────────────────────────────────────────────────
+
+// ListForRotation implements maniflex.KeyRotationTx.
+func (t *txAdapter) ListForRotation(ctx context.Context, model *maniflex.ModelMeta, afterID string, limit int) ([]any, error) {
+	p := t.newPH()
+	where := ""
+	if afterID != "" {
+		where = fmt.Sprintf(" WHERE %s > %s", q("id"), p.add(afterID))
+	}
+	query := fmt.Sprintf("SELECT * FROM %s%s ORDER BY %s ASC LIMIT %s",
+		q(model.TableName), where, q("id"), p.add(limit))
+	rows, err := t.tx.QueryContext(ctx, query, p.args...)
+	if err != nil {
+		return nil, fmt.Errorf("tx ListForRotation: %w", err)
+	}
+	defer rows.Close()
+	return t.scanStruct(rows, model)
+}
+
+// FindByIDForRotation implements maniflex.KeyRotationTx.
+func (t *txAdapter) FindByIDForRotation(ctx context.Context, model *maniflex.ModelMeta, id string) (any, error) {
+	return t.findForUpdate(ctx, model, id, "")
+}
+
+// UpdateForRotation implements maniflex.KeyRotationTx. It stamps updated_at, as the
+// Update that rotates a row of any other model does.
+func (t *txAdapter) UpdateForRotation(ctx context.Context, model *maniflex.ModelMeta, id string, values map[string]any) error {
+	data := maps.Clone(values)
+	injectTimestamps(model, data, false)
+	p := t.newPH()
+	sets := make([]string, 0, len(data))
+	for col, val := range data {
+		sets = append(sets, fmt.Sprintf("%s = %s", q(col), p.add(normaliseTx(val))))
+	}
+	query := fmt.Sprintf("UPDATE %s SET %s WHERE %s = %s",
+		q(model.TableName), strings.Join(sets, ", "), q("id"), p.add(id))
+	res, err := t.tx.ExecContext(ctx, query, p.args...)
+	if err != nil {
+		return fmt.Errorf("tx UpdateForRotation: %w", normalizeErr(t.errNormalizer, err, model.TableName))
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return maniflex.ErrNotFound
+	}
+	return nil
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 func normaliseTx(v any) any {
@@ -643,4 +694,7 @@ func normaliseTx(v any) any {
 }
 
 // Ensure *txAdapter implements maniflex.Tx at compile time.
-var _ maniflex.Tx = (*txAdapter)(nil)
+var (
+	_ maniflex.Tx            = (*txAdapter)(nil)
+	_ maniflex.KeyRotationTx = (*txAdapter)(nil)
+)

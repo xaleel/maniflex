@@ -302,6 +302,9 @@ func RotateEncryptionKey(ctx context.Context, s *Server, modelName, oldKeyID, ne
 // keyset pagination. Both encryption keys must remain available until Complete
 // is true.
 //
+// Soft-deleted rows are rotated too, and stay deleted. On a model with soft delete
+// this needs an adapter whose Tx implements KeyRotationTx, as the bundled ones do.
+//
 // Before writing anything, the function preflights the full requested range.
 // Encrypted+unique fields require a dedicated blind-index key and their stored
 // digest must already match it. The digest is not changed during rotation:
@@ -428,19 +431,9 @@ func scanEncryptionRotation(
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("maniflex.RotateEncryptionKey: interrupted after %q: %w", lastID, err)
 		}
-		qp := &QueryParams{
-			Page:  1,
-			Limit: pageSize,
-			Sorts: []SortExpr{{DBName: "id", Direction: SortAsc}},
-		}
-		if lastID != "" {
-			qp.Filters = []*FilterExpr{
-				{Field: "id", Operator: OpGt, Value: lastID},
-			}
-		}
-		recs, _, dbErr := adapter.FindMany(ctx, meta, qp)
-		if dbErr != nil {
-			return fmt.Errorf("maniflex.RotateEncryptionKey: FindMany after %q: %w", lastID, dbErr)
+		recs, err := rotationPage(ctx, adapter, meta, lastID, pageSize)
+		if err != nil {
+			return fmt.Errorf("maniflex.RotateEncryptionKey: reading rows after %q: %w", lastID, err)
 		}
 		if len(recs) == 0 {
 			break
@@ -479,6 +472,45 @@ func scanEncryptionRotation(
 		}
 	}
 	return nil
+}
+
+// rotationPage reads the next rows in id order, soft-deleted ones included: they can
+// be restored, and would be unreadable once the old key is discarded.
+func rotationPage(ctx context.Context, adapter DBAdapter, meta *ModelMeta, afterID string, limit int) ([]any, error) {
+	if !meta.SoftDelete.Enabled {
+		qp := &QueryParams{
+			Page:  1,
+			Limit: limit,
+			Sorts: []SortExpr{{DBName: "id", Direction: SortAsc}},
+		}
+		if afterID != "" {
+			qp.Filters = []*FilterExpr{{Field: "id", Operator: OpGt, Value: afterID}}
+		}
+		recs, _, err := adapter.FindMany(ctx, meta, qp)
+		return recs, err
+	}
+	tx, err := adapter.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck // only read from
+	rot, err := keyRotationTx(tx, meta)
+	if err != nil {
+		return nil, err
+	}
+	return rot.ListForRotation(ctx, meta, afterID, limit)
+}
+
+// keyRotationTx returns what reaches the soft-deleted rows of meta, or an error if the
+// adapter offers nothing that does.
+func keyRotationTx(tx Tx, meta *ModelMeta) (KeyRotationTx, error) {
+	rot, ok := tx.(KeyRotationTx)
+	if !ok {
+		return nil, fmt.Errorf("model %q has soft delete, and its database adapter cannot reach "+
+			"deleted rows (its Tx does not implement maniflex.KeyRotationTx), so they would stay under the old key",
+			meta.Name)
+	}
+	return rot, nil
 }
 
 // rotatedFields returns the encrypted columns of row that are still under oldKeyID,
@@ -573,7 +605,7 @@ func rotatedFields(
 // writeRotated writes update, made from row, if row still holds the values update was
 // made from. If a client has changed one since, it writes nothing and returns the row
 // as it is now: writing would put the old value back over theirs (audit FILE-2). A
-// row deleted since comes back as nil.
+// row that is gone comes back as nil; a soft-deleted one is written like any other.
 //
 // The row is locked between the comparison and the write. The values were encrypted
 // before, so that the lock is not held over calls to a remote KeyProvider.
@@ -586,7 +618,15 @@ func writeRotated(
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op after a successful Commit
 
-	rec, err := tx.FindByIDForUpdate(ctx, meta, id)
+	var rot KeyRotationTx
+	find := tx.FindByIDForUpdate
+	if meta.SoftDelete.Enabled {
+		if rot, err = keyRotationTx(tx, meta); err != nil {
+			return false, nil, err
+		}
+		find = rot.FindByIDForRotation
+	}
+	rec, err := find(ctx, meta, id)
 	if errors.Is(err, ErrNotFound) {
 		return false, nil, nil
 	}
@@ -600,11 +640,15 @@ func writeRotated(
 			return false, now, nil
 		}
 	}
-	upRec, err := mapToRecord(meta, update)
-	if err != nil {
-		return false, nil, err
+	if rot != nil {
+		err = rot.UpdateForRotation(ctx, meta, id, update)
+	} else {
+		var upRec any
+		if upRec, err = mapToRecord(meta, update); err == nil {
+			_, err = tx.Update(ctx, meta, id, upRec, presentDBKeys(update))
+		}
 	}
-	if _, err := tx.Update(ctx, meta, id, upRec, presentDBKeys(update)); err != nil {
+	if err != nil {
 		return false, nil, err
 	}
 	return true, nil, tx.Commit()

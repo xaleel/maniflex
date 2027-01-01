@@ -18,6 +18,8 @@
 - **Security:** on a model with an `upload:stream` field, a client could upload to that field even when it was `readonly`, `hidden` or `immutable`. It is refused with 422, as a buffered upload is.
 - **Bugfix:** on such a model, a multipart request that repeated a file part, or was refused midway, left temp files on the server's disk for good, and a repeated `upload:stream` part left stray objects in storage. The last part still wins.
 - **Bugfix:** `RotateEncryptionKey` no longer overwrites a client's concurrent change to an encrypted field with the value it read before, or stops at a row deleted meanwhile. Each row is now written in a transaction of its own.
+- **Bugfix:** `RotateEncryptionKey` rotates soft-deleted rows too. It skipped them and still reported `Complete`, so they became unreadable once the old key was discarded. **Check:** if you rotated a model with soft delete before, run it again while you still have the old key. A custom adapter's `Tx` must implement the new `maniflex.KeyRotationTx` to rotate such a model; otherwise it returns an error.
+- **Bugfix:** on SQLite, soft delete stores `deleted_at` in the same format as every other timestamp. The old format could not be read back; it now can.
 - **Bugfix:** a nullable (`*string`) `encrypted` field lost its value on create: the pointer's address was encrypted instead. Reads returned ciphertext, and key rotation skipped the field. **Check:** rows created so far decrypt to text like `0xc0000140a0`, and their values must be entered again.
 - **Bugfix:** setting an `encrypted,unique` field to null releases its value for another record, and more than one record may have none. The second was refused with 409.
 

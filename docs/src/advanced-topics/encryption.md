@@ -315,6 +315,12 @@ range before writing. Malformed base64, invalid envelopes, decrypt failures,
 and mismatched legacy blind indexes are returned with their row ID, field, and
 stage. It never reports success after silently skipping corruption.
 
+Soft-deleted rows are rotated too, and stay deleted, so a record restored later
+is still readable. A corrupt one is reported like any other row: repair it, or
+remove it for good, before rotating. The bundled SQLite and Postgres adapters
+support this. With a custom adapter, rotating a model that has soft delete
+returns an error unless its `Tx` implements `maniflex.KeyRotationTx`.
+
 The operation is not atomic across all rows. On an interruption or adapter
 error, resume with `AfterID: report.LastID`; already-rotated envelopes are
 idempotently skipped. If `report.Failures` is non-empty, repair those rows and
@@ -369,7 +375,7 @@ on the output of `Encrypt`.
 |---|---|
 | `mfx:"encrypted"` + `unique` | HMAC companion column; standard unique violation as `409` |
 | `mfx:"encrypted"` + `filterable` / `sortable` | not allowed — a query that filters, sorts or aggregates by an encrypted field is refused with `400` (`ENCRYPTED_FIELD_NOT_FILTERABLE`, `_NOT_SORTABLE` or `_NOT_AGGREGATABLE`); the tag itself is not stripped |
-| `mfx:"encrypted"` + soft-delete | independent — soft-delete operates on a separate marker column |
+| `mfx:"encrypted"` + soft-delete | independent — soft-delete operates on a separate marker column. Key rotation includes soft-deleted rows |
 | `mfx:"encrypted"` + versioning | encrypted fields are excluded from **both** the `diff` and the `snapshot`, along with their `_hmac` companions. The history row is built from the decrypted record, so anything left in it would be stored as plaintext |
 | `mfx:"encrypted"` + audit log | the audit `Changes` diff does **not** exclude encrypted fields automatically; use `WithExcludeFields` to keep them out |
 | `mfx:"encrypted"` + relations | a relation FK is never encrypted; relation joins remain unaffected. Encrypted fields on an **included** relation are decrypted like any other read |

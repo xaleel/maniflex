@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Bugfix:** `LocalStorage` replaces a file only once the new one is complete. A failed upload to a key that existed deleted the old file, and a download during one got part of it.
 - **Bugfix (behaviour change):** sorting by an `encrypted` field, or using one in `/aggregate`, returns 400 as filtering does, and the OpenAPI document no longer offers it. The order was random, and `group_by` returned ciphertext.
 - **Security:** `VaultKeyProvider` refuses a key name Vault would not accept, such as `../keys/other/config`. The name is read from the stored value, so someone who could write to the database could aim the provider's Vault token at other endpoints.
 - **Security (behaviour change):** file downloads send `Cache-Control`, so a shared cache does not serve them to others: `private, no-store` from attachment routes and `private` from `/files/{key}`. **Migrate:** if a CDN should cache `/files`, set your own `Cache-Control` in `FilesConfig.BeforeMiddlewares`.

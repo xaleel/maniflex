@@ -10,6 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+
+	"github.com/google/uuid"
 
 	"github.com/xaleel/maniflex"
 )
@@ -26,6 +29,10 @@ import (
 type LocalStorage struct {
 	basePath string // absolute path to the root directory
 	root     *os.Root
+
+	// mu keeps a file and its metadata, which are replaced one after the other, from
+	// being read or removed in between. It is not held while content is copied.
+	mu sync.RWMutex
 }
 
 // NewLocalStorage creates a LocalStorage rooted at basePath.
@@ -51,8 +58,9 @@ func (s *LocalStorage) Close() error {
 	return s.root.Close()
 }
 
-// Store writes the contents of r to the given key. The copy is cancelled when
-// ctx is cancelled, leaving no partial file behind.
+// Store writes the contents of r to the given key. The file appears, or replaces the
+// one that was there, only once it is complete: a write that fails or is cancelled
+// leaves the key as it was.
 func (s *LocalStorage) Store(ctx context.Context, key string, r io.Reader, meta maniflex.FileMeta) error {
 	if isMetaKey(key) {
 		return fmt.Errorf("storage: key %q reserved for metadata sidecar", key)
@@ -61,37 +69,56 @@ func (s *LocalStorage) Store(ctx context.Context, key string, r io.Reader, meta 
 	if err != nil {
 		return err
 	}
-
-	if err := s.root.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+	metaBytes, err := json.Marshal(meta)
+	if err != nil {
+		return fmt.Errorf("storage: marshal metadata for %q: %w", key, err)
+	}
+	dir := filepath.Dir(name)
+	if err := s.root.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("storage: create directories for %q: %w", key, err)
 	}
 
-	f, err := s.root.Create(name)
+	// The metadata suffix keeps the unfinished files out of reach of any key.
+	tmp := filepath.Join(dir, ".tmp-"+uuid.NewString())
+	tmpData, tmpMeta := tmp+".data"+metaSuffix, tmp+metaSuffix
+	defer s.root.Remove(tmpData) //nolint:errcheck // gone once renamed
+	defer s.root.Remove(tmpMeta) //nolint:errcheck // gone once renamed
+
+	f, err := s.root.Create(tmpData)
 	if err != nil {
 		return fmt.Errorf("storage: create file %q: %w", key, err)
 	}
-
 	if _, err := io.Copy(f, ctxReader{ctx: ctx, r: r}); err != nil {
 		f.Close()
-		s.root.Remove(name)
 		return fmt.Errorf("storage: write file %q: %w", key, err)
 	}
 	if err := f.Close(); err != nil {
-		s.root.Remove(name)
 		return fmt.Errorf("storage: close file %q: %w", key, err)
 	}
-
-	// Write metadata as sibling .meta.json
-	metaBytes, err := json.Marshal(meta)
-	if err != nil {
-		s.root.Remove(name)
-		return fmt.Errorf("storage: marshal metadata for %q: %w", key, err)
-	}
-	if err := s.root.WriteFile(name+metaSuffix, metaBytes, 0o644); err != nil {
-		s.root.Remove(name)
+	if err := s.root.WriteFile(tmpMeta, metaBytes, 0o644); err != nil {
 		return fmt.Errorf("storage: write metadata for %q: %w", key, err)
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// A rename would replace a symlink that leads outside the root. Refuse it, as
+	// every other operation does.
+	for _, path := range []string{name, name + metaSuffix} {
+		fi, err := s.root.Stat(path)
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("storage: store %q: %w", key, err)
+		}
+		if err == nil && fi.IsDir() {
+			return fmt.Errorf("storage: key %q names a directory", key)
+		}
+	}
+	// Metadata first: a crash in between then leaves no file without its type.
+	if err := s.root.Rename(tmpMeta, name+metaSuffix); err != nil {
+		return fmt.Errorf("storage: write metadata for %q: %w", key, err)
+	}
+	if err := s.root.Rename(tmpData, name); err != nil {
+		return fmt.Errorf("storage: write file %q: %w", key, err)
+	}
 	return nil
 }
 
@@ -128,6 +155,8 @@ func (s *LocalStorage) open(key string) (*os.File, maniflex.FileMeta, error) {
 		return nil, maniflex.FileMeta{}, err
 	}
 
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	f, err := s.root.Open(name)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -163,6 +192,8 @@ func (s *LocalStorage) Delete(_ context.Context, key string) error {
 		return err
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	primary := s.root.Remove(name)
 	if primary != nil && !os.IsNotExist(primary) {
 		return fmt.Errorf("storage: delete file %q: %w", key, primary)
@@ -221,6 +252,8 @@ func (s *LocalStorage) Stat(_ context.Context, key string) (maniflex.FileMeta, e
 	if err != nil {
 		return maniflex.FileMeta{}, err
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	fi, err := s.root.Stat(name)
 	if err != nil {
 		if os.IsNotExist(err) {

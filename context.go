@@ -501,11 +501,11 @@ type ServerContext struct {
 	// via trackReplacedFile; drained by deleteReplacedFiles.
 	replacedFiles []storedFile
 
-	// streamedFileFields records the JSON names of mfx:"file,upload:stream" fields
-	// already stored during Deserialize, so the Service step's processFileFields
+	// streamedFileFields maps the JSON name of each mfx:"file,upload:stream" field
+	// already stored during Deserialize to its storage key, so the Service step's processFileFields
 	// leaves them alone instead of re-processing the key it wrote as a reference
 	// (which would cost a redundant Stat). Populated via markStreamedFile.
-	streamedFileFields map[string]struct{}
+	streamedFileFields map[string]string
 }
 
 // storedFile pairs an object key with the storage backend it was written to, so
@@ -1385,13 +1385,13 @@ func (c *ServerContext) TrackStoredFile(key string, storage FileStorage) {
 	c.storedFiles = append(c.storedFiles, storedFile{key: key, storage: storage})
 }
 
-// markStreamedFile records that the file field jsonName was stored during
+// markStreamedFile records that the file field jsonName was stored under key during
 // Deserialize by the upload:stream path, so the Service step skips it.
-func (c *ServerContext) markStreamedFile(jsonName string) {
+func (c *ServerContext) markStreamedFile(jsonName, key string) {
 	if c.streamedFileFields == nil {
-		c.streamedFileFields = make(map[string]struct{})
+		c.streamedFileFields = make(map[string]string)
 	}
-	c.streamedFileFields[jsonName] = struct{}{}
+	c.streamedFileFields[jsonName] = key
 }
 
 // isStreamedFile reports whether jsonName was already stored during Deserialize

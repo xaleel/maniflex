@@ -1,9 +1,13 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -310,5 +314,175 @@ func TestStreamUpload_NonStreamingModelStillBuffers(t *testing.T) {
 	sizes := store.storeSizes()
 	if len(sizes) != 1 || sizes[0] == 0 {
 		t.Errorf("Store sizes = %v, want one non-zero size (buffered path knows the length up front)", sizes)
+	}
+}
+
+// multipartParts builds a multipart body with parts in order, repeats included,
+// which the map-shaped POSTMultipart cannot express.
+func multipartParts(t *testing.T, parts ...[3]string) (contentType string, body []byte) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for _, p := range parts {
+		name, filename, value := p[0], p[1], p[2]
+		var w io.Writer
+		var err error
+		if filename == "" {
+			w, err = mw.CreateFormField(name)
+		} else {
+			w, err = mw.CreateFormFile(name, filename)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return mw.FormDataContentType(), buf.Bytes()
+}
+
+// Audit FILE-1: a file part that is not the streaming field is spilled to a temp
+// file, which only closing its entry in ctx.Files removes. A repeated name
+// replaced the entry, and a request refused midway never published any, so the
+// temp files stayed: a disk filled one request at a time.
+//
+// Not parallel: it points TMPDIR, which is the process's, at a directory of its own.
+func TestStreamUpload_LeavesNoTempFiles(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	store := newSizeSpy()
+	srv := testutil.NewServer(t, testutil.Options{Models: []any{streamMixedDoc{}, streamClipDoc{}}, FileStorage: store})
+	title := [3]string{"title", "", "x"}
+
+	for _, tc := range []struct {
+		name, path string
+		status     int
+		parts      [][3]string
+	}{
+		{"repeated unknown part", "/stream_mixed_docs", 201, [][3]string{title, {"junk", "a", "1"}, {"junk", "b", "2"}, {"junk", "c", "3"}}},
+		{"repeated buffered field", "/stream_mixed_docs", 201, [][3]string{title, {"thumb", "a", "1"}, {"thumb", "b", "2"}}},
+		{"refused by a later part", "/stream_clip_docs", 415, [][3]string{{"junk", "a", "1"}, {"clip", "x.txt", "not a pdf"}}},
+		{"no repeats", "/stream_mixed_docs", 201, [][3]string{title, {"thumb", "a", "1"}, {"junk", "b", "2"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ct, body := multipartParts(t, tc.parts...)
+			srv.POST(tc.path, body, map[string]string{"Content-Type": ct}).AssertStatus(tc.status)
+			left, err := filepath.Glob(filepath.Join(tmp, "mfx-upload-*"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range left {
+				t.Errorf("left behind: %s", filepath.Base(f))
+				os.Remove(f)
+			}
+		})
+	}
+}
+
+// Repeating the streaming field stores an object per part, and the record names
+// only the last, which has always been the one that counts.
+func TestStreamUpload_RepeatedFieldKeepsOnlyTheLastObject(t *testing.T) {
+	t.Parallel()
+	store := newSizeSpy()
+	srv := testutil.NewServer(t, testutil.Options{Models: []any{streamVideoDoc{}}, FileStorage: store})
+	ct, body := multipartParts(t, [3]string{"title", "", "x"},
+		[3]string{"video", "a.mp4", "first"}, [3]string{"video", "b.mp4", "second"}, [3]string{"video", "c.mp4", "third"})
+	resp := srv.POST("/stream_video_docs", body, map[string]string{"Content-Type": ct})
+	resp.AssertStatus(http.StatusCreated)
+	key := testutil.Field(t, resp.Data(), "video")
+	deadline := time.Now().Add(2 * time.Second)
+	for len(store.Keys()) != 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if keys := store.Keys(); len(keys) != 1 || keys[0] != key {
+		t.Errorf("stored objects %v, want only the record's %q", keys, key)
+	}
+	if got := srv.GETRaw("/files/" + key); string(got.Body) != "third" {
+		t.Errorf("the record's file holds %q, want the last part", got.Body)
+	}
+}
+
+// A streamed field is marked as stored, so the Service step does not check its key
+// again. A form value of the same name, sent after the file, replaced the key and
+// was then believed: any key at all, another principal's included.
+func TestStreamUpload_ValueCannotReplaceTheStreamedKey(t *testing.T) {
+	t.Parallel()
+	store := newSizeSpy()
+	srv := testutil.NewServer(t, testutil.Options{Models: []any{streamVideoDoc{}}, FileStorage: store})
+	const foreign = "mfxs1/0123456789abcdef/uploads/theirs.mp4"
+	if err := store.MemoryStorage.Store(context.Background(), foreign, bytes.NewReader([]byte("theirs")), maniflex.FileMeta{}); err != nil {
+		t.Fatal(err)
+	}
+	title, file, value := [3]string{"title", "", "x"}, [3]string{"video", "a.mp4", "mine"}, [3]string{"video", "", foreign}
+	for name, parts := range map[string][][3]string{"value last": {title, file, value}, "value first": {title, value, file}} {
+		ct, body := multipartParts(t, parts...)
+		resp := srv.POST("/stream_video_docs", body, map[string]string{"Content-Type": ct})
+		resp.AssertStatus(http.StatusCreated)
+		if key := testutil.Field(t, resp.Data(), "video"); key == foreign {
+			t.Errorf("%s: the record points at another principal's file", name)
+		} else if got := srv.GETRaw("/files/" + key); string(got.Body) != "mine" {
+			t.Errorf("%s: the record's file holds %q, want the upload", name, got.Body)
+		}
+	}
+	// On its own, the value is a key reference and is refused as one.
+	ct, body := multipartParts(t, title, value)
+	srv.POST("/stream_video_docs", body, map[string]string{"Content-Type": ct}).AssertStatus(http.StatusForbidden)
+}
+
+type streamReadonlyDoc struct {
+	maniflex.BaseModel
+	Title string `json:"title" db:"title"`
+	Video string `json:"video" db:"video" mfx:"file,upload:stream,readonly"`
+}
+
+// A buffered upload to a field the client may not write is refused. A streamed one
+// was stored, then dropped from the write, which left the object with no record.
+func TestStreamUpload_UnwritableFieldStoresNothing(t *testing.T) {
+	t.Parallel()
+	store := newSizeSpy()
+	srv := testutil.NewServer(t, testutil.Options{Models: []any{streamReadonlyDoc{}}, FileStorage: store})
+	resp := srv.POSTMultipart("/stream_readonly_docs", map[string]string{"title": "x"},
+		map[string]testutil.FileUpload{"video": {Filename: "a.mp4", ContentType: "video/mp4", Body: []byte("x")}})
+	resp.AssertStatus(http.StatusUnprocessableEntity)
+	if n := len(store.storeSizes()); n != 0 {
+		t.Errorf("%d objects were stored for a field the client may not write", n)
+	}
+}
+
+type streamFixedDoc struct {
+	maniflex.BaseModel
+	Fixed string `json:"fixed" db:"fixed" mfx:"file,upload:stream,immutable"`
+	Swap  string `json:"swap"  db:"swap"  mfx:"file,upload:stream"`
+}
+
+func TestStreamUpload_Update(t *testing.T) {
+	t.Parallel()
+	store := newSizeSpy()
+	srv := testutil.NewServer(t, testutil.Options{Models: []any{streamFixedDoc{}}, FileStorage: store})
+	ct, body := multipartParts(t, [3]string{"fixed", "a", "fixed"}, [3]string{"swap", "b", "old"})
+	created := srv.POST("/stream_fixed_docs", body, map[string]string{"Content-Type": ct})
+	created.AssertStatus(http.StatusCreated) // an immutable field is set once
+	path := "/stream_fixed_docs/" + created.ID()
+	fixed := testutil.Field(t, created.Data(), "fixed")
+
+	ct, body = multipartParts(t, [3]string{"fixed", "a", "changed"})
+	srv.PATCH(path, body, map[string]string{"Content-Type": ct}).AssertStatus(http.StatusUnprocessableEntity)
+
+	// Replacing the file with a repeated part leaves one object: neither
+	// the old file nor the part that lost.
+	ct, body = multipartParts(t, [3]string{"swap", "c", "lost"}, [3]string{"swap", "d", "new"})
+	patched := srv.PATCH(path, body, map[string]string{"Content-Type": ct})
+	patched.AssertStatus(http.StatusOK)
+	swap := testutil.Field(t, patched.Data(), "swap")
+	deadline := time.Now().Add(2 * time.Second)
+	for len(store.Keys()) != 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !store.HasKey(fixed) || !store.HasKey(swap) || len(store.Keys()) != 2 {
+		t.Errorf("stored objects %v, want %q and %q", store.Keys(), fixed, swap)
 	}
 }

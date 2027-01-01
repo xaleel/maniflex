@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Security:** on a model with an `upload:stream` field, a client could upload to that field even when it was `readonly`, `hidden` or `immutable`. It is refused with 422, as a buffered upload is.
+- **Bugfix:** on such a model, a multipart request that repeated a file part, or was refused midway, left temp files on the server's disk for good, and a repeated `upload:stream` part left stray objects in storage. The last part still wins.
+
 ## v0.20.0 (2027-01-01)
 
 - **Bugfix:** `jobs/sql` on Postgres no longer returns no jobs while work is waiting when many workers compete for few `GroupKey`s. Each claim now considers only a key's first ready job, so workers move on to another key instead of colliding, and one key's backlog no longer fills a batch.

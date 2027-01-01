@@ -165,7 +165,10 @@ func (s *defaultSteps) parseMultipartStreaming(ctx *ServerContext) error {
 		ctx.ParsedBody = NewRequestBody(nil)
 	}
 	present := make(map[string]struct{})
+	// Published before the first part is read, so that the request's cleanup closes
+	// the temp files of one that is refused midway.
 	files := make(map[string]*UploadedFile)
+	ctx.Files = files
 
 	for {
 		part, err := mr.NextPart()
@@ -181,7 +184,6 @@ func (s *defaultSteps) parseMultipartStreaming(ctx *ServerContext) error {
 	}
 
 	ctx.present = present
-	ctx.Files = files
 	coerceFormValues(ctx)
 	return nil
 }
@@ -225,6 +227,11 @@ func (s *defaultSteps) handleStreamPart(ctx *ServerContext, part *multipart.Part
 			fmt.Sprintf("failed to read uploaded file %q: %s", name, err.Error()))
 		return err
 	}
+	// The last part of a name wins. Closing the one it replaces is what removes that
+	// one's temp file (audit FILE-1).
+	if old := files[name]; old != nil {
+		old.Reader.Close()
+	}
 	files[name] = uf
 	return nil
 }
@@ -252,6 +259,12 @@ func (s *defaultSteps) abortMultipartRead(ctx *ServerContext, err error) error {
 func (s *defaultSteps) streamStoreFile(ctx *ServerContext, field FieldMeta, part *multipart.Part) error {
 	jn := field.Tags.JSONName
 
+	// The Service step skips a streamed field, so this is the only place that asks.
+	if msg := fileFieldNotWritable(ctx, field); msg != "" {
+		ctx.Abort(http.StatusUnprocessableEntity, "VALIDATION_ERROR", msg)
+		return fmt.Errorf("field %q: not client-writable", jn)
+	}
+
 	contentType, body, err := resolveContentTypeStreaming(part.Header.Get("Content-Type"), part)
 	if err != nil {
 		if isBodyTooLarge(err) {
@@ -271,7 +284,8 @@ func (s *defaultSteps) streamStoreFile(ctx *ServerContext, field FieldMeta, part
 	// On update with auto_delete, queue the replaced object for deletion after
 	// the write commits, not now — a later failure would otherwise orphan the
 	// row while its blob is already gone (BUG-1). Same as handleFileUpload.
-	if ctx.Operation == OpUpdate && field.Tags.AutoDelete {
+	repeated, isRepeat := ctx.streamedFileFields[jn]
+	if ctx.Operation == OpUpdate && field.Tags.AutoDelete && !isRepeat {
 		if oldKey, ok := s.getOldFileKey(ctx, field); ok && oldKey != "" {
 			ctx.trackReplacedFile(oldKey, s.storage)
 		}
@@ -315,6 +329,10 @@ func (s *defaultSteps) streamStoreFile(ctx *ServerContext, field FieldMeta, part
 	// The key flows to the DB as the field's value, and the field is marked so the
 	// Service step does not re-process it as a key reference (an extra Stat).
 	ctx.SetField(jn, key)
-	ctx.markStreamedFile(jn)
+	ctx.markStreamedFile(jn, key)
+	if isRepeat {
+		// The last part wins here too, which leaves the earlier object unreferenced.
+		ctx.trackReplacedFile(repeated, s.storage)
+	}
 	return nil
 }
